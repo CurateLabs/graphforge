@@ -452,6 +452,12 @@ fn row_group_counts_above_i32_are_refused() {
     wire.byte(0xfc);
     wire.vlq(u64::try_from(i32::MAX).unwrap() + 1);
     wire.byte(0);
-    assert_storage_error(preflight(&wire.0, u64::MAX, None).unwrap_err());
+    // The footer carries no row-group bodies, so assert the count refusal
+    // itself rather than any storage error a truncated body would also raise.
+    let error = preflight(&wire.0, u64::MAX, None).unwrap_err();
+    assert!(
+        matches!(&error, GfError::Storage(message) if message.contains("list count exceeds i32")),
+        "{error:?}"
+    );
     assert!(parquet::file::metadata::ParquetMetaDataReader::decode_metadata(&wire.0).is_err());
 }
