@@ -5,7 +5,8 @@
 //! writes fewer bytes to its spill files than the values of the rows it
 //! spills, which an uncompressed Arrow IPC file cannot do. Sorts, aggregates
 //! and sort-merge joins under a small pool return the answers of a 1 GiB pool,
-//! with NULLs among their keys and values, and over empty inputs.
+//! with NULLs among their keys and values, over empty inputs, and page by page
+//! with `SKIP` and `LIMIT`.
 //!
 //! Each spilling sort prints its spill metrics; `--no-capture` shows them
 //! (the measurement method is in `docs/development/execution-resource-policy.md`).
@@ -191,6 +192,74 @@ fn a_spilling_aggregate_returns_the_large_budget_groups() {
         groups.column(1).null_count() > 0,
         "groups whose values are all NULL"
     );
+}
+
+/// The groups of [`AGGREGATE`] in `ORDER BY g` order (NULL last), rendered
+/// as `[g, m, c]`, computed from the definition of its rows.
+fn expected_groups() -> Vec<[String; 3]> {
+    let value = |i: i64| (i % 200_000 % 7 != 0).then(|| format!("payload-payload-payload-{i}"));
+    let group = |rows: &mut dyn Iterator<Item = i64>, key: String| {
+        let values = rows.filter_map(value).collect::<Vec<_>>();
+        let max = values
+            .iter()
+            .max()
+            .cloned()
+            .unwrap_or_else(|| "null".to_owned());
+        [key, max, values.len().to_string()]
+    };
+    let mut groups = (0..200_000_i64)
+        .filter(|g| g % 1000 != 999)
+        .map(|g| group(&mut [g, g + 200_000].into_iter(), g.to_string()))
+        .collect::<Vec<_>>();
+    groups.push(group(
+        &mut (0..400_000_i64).filter(|i| i % 1000 == 999),
+        "null".to_owned(),
+    ));
+    groups
+}
+
+/// `batch`'s rows rendered as text, NULL as `null`.
+fn rendered(batch: &RecordBatch) -> Vec<[String; 3]> {
+    use arrow::array::Array;
+    let cell = |column: usize, row: usize| {
+        let array = batch.column(column);
+        if array.is_null(row) {
+            "null".to_owned()
+        } else {
+            arrow::util::display::array_value_to_string(array, row).unwrap()
+        }
+    };
+    (0..batch.num_rows())
+        .map(|row| [cell(0, row), cell(1, row), cell(2, row)])
+        .collect()
+}
+
+/// Pages of [`AGGREGATE`]: each is a `TopK` of `skip + limit` rows over every
+/// group the spilling aggregate produced. The pages stay shallow because a
+/// `TopK` does not spill (#2396).
+#[test]
+fn pages_of_a_spilling_aggregate_return_exactly_their_rows() {
+    const POOL: u64 = 16 * MIB;
+    let groups = expected_groups();
+    assert_eq!(groups.len(), 199_801);
+    // The first page, a page across groups whose values are all NULL (every
+    // seventh), and an empty page.
+    for (skip, limit) in [(0, 5), (1_000, 10), (3, 0)] {
+        let statement = format!("{AGGREGATE} SKIP {skip} LIMIT {limit}");
+        // A page that asks for rows must aggregate every group first, which
+        // outgrows the pool without spill. `LIMIT 0` needs no input at all.
+        if limit > 0 {
+            let refused = open(None, None, POOL)
+                .execute(&statement)
+                .expect_err("the aggregate under the page outgrows the pool without spill");
+            assert!(
+                refused.to_string().contains("aggregate cannot spill"),
+                "{statement}: {refused}"
+            );
+        }
+        let (page, _) = assert_large_budget_rows(None, POOL, &statement);
+        assert_eq!(rendered(&page), groups[skip..skip + limit], "{statement}");
+    }
 }
 
 const JOIN_NODES: usize = 16_384;
