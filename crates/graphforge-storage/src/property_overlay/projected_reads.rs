@@ -342,6 +342,11 @@ fn open_projected_fragment(
     });
     let page_reservation_bytes =
         if let Some(budget) = &context.budget.execution {
+            let scratch = |bytes: usize| {
+                budget
+                    .reserve(bytes)
+                    .map(|guard| Box::new(guard) as Box<dyn std::any::Any>)
+            };
             let memory = super::parquet_budget::parquet_resource_admission(
                 footer.metadata(),
                 context.limits,
@@ -351,6 +356,7 @@ fn open_projected_fragment(
                 admitted_batch_rows(context.limits),
                 true,
                 corrupt,
+                Some(&scratch),
             )?;
             if memory.decoded > context.limits.max_buffered_bytes / 4 {
                 return Err(corrupt(

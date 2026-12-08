@@ -65,6 +65,7 @@ fn flat_plain_bytes_release_transition_page_admission_only_while_idle() {
             BATCH_ROWS,
             true,
             corrupt,
+            None,
         )
         .unwrap();
         if encoding == Encoding::PLAIN && !repeated {
@@ -435,6 +436,7 @@ fn admitted_reader_rejects_oversized_dictionary_count_before_offset_allocation()
         ROWS,
         true,
         corrupt,
+        None,
     )
     .unwrap();
     let offset = u64::try_from(
@@ -575,6 +577,7 @@ fn page_audit_rejects_size_mismatch_when_parquet_skips_decompression() {
             1,
             true,
             corrupt,
+            None,
         )
         .unwrap();
         assert_eq!(builder.build().unwrap().next().unwrap().unwrap(), batch);
@@ -613,6 +616,7 @@ fn page_audit_rejects_size_mismatch_when_parquet_skips_decompression() {
             1,
             true,
             corrupt,
+            None,
         )
         .err()
         .expect("the no-decompression body must match its size claim");
@@ -669,6 +673,7 @@ fn page_audit_rejects_cumulative_pages_larger_than_column_footer() {
         2,
         true,
         corrupt,
+        None,
     )
     .unwrap();
     assert_eq!(builder.build().unwrap().next().unwrap().unwrap(), batch);
@@ -710,6 +715,7 @@ fn page_audit_rejects_cumulative_pages_larger_than_column_footer() {
         2,
         true,
         corrupt,
+        None,
     )
     .err()
     .expect("all page sizes must fit the column footer claim");
@@ -790,6 +796,7 @@ fn admit_recorded(
         2,
         include_codec,
         corrupt,
+        None,
     );
     (admitted, recorder.farthest.load(Ordering::Relaxed))
 }
@@ -892,4 +899,200 @@ fn funded_value_encodings_are_admitted() {
         let (admitted, _) = admit_recorded(file, &metadata, true);
         assert!(admitted.is_ok(), "{encoding:?}: {:?}", admitted.err());
     }
+}
+
+/// A repeated dictionary-encoded string column, as an email or language list
+/// property stores, costs each decoded value at most the dictionary's longest
+/// entry, not its whole page.
+#[test]
+fn repeated_dictionary_bytes_admit_longest_entry_per_value() {
+    use arrow::array::{ListBuilder, StringBuilder};
+    use parquet::basic::{Compression, ZstdLevel};
+    use std::cell::Cell;
+
+    const ROWS: usize = 3_000;
+    const PER_ROW: usize = 3;
+    const BATCH_ROWS: usize = 2;
+    // Distinct short values fill a large dictionary page; one long value
+    // shared by every row proves the bound still covers the widest entry.
+    let long = "y".repeat(4 * 1024);
+    for (shared_long, compression) in [
+        (false, Compression::UNCOMPRESSED),
+        (false, Compression::ZSTD(ZstdLevel::try_new(1).unwrap())),
+        (true, Compression::UNCOMPRESSED),
+        (true, Compression::ZSTD(ZstdLevel::try_new(1).unwrap())),
+    ] {
+        let mut lists = ListBuilder::new(StringBuilder::new());
+        for row in 0..ROWS {
+            for slot in 0..PER_ROW {
+                if shared_long && slot == 0 {
+                    lists.values().append_value(&long);
+                } else {
+                    lists
+                        .values()
+                        .append_value(format!("person{row}-{slot}@example.org"));
+                }
+            }
+            lists.append(true);
+        }
+        let values: ArrayRef = Arc::new(lists.finish());
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "email",
+            values.data_type().clone(),
+            false,
+        )]));
+        let batch = RecordBatch::try_new(Arc::clone(&schema), vec![values]).unwrap();
+        let file = tempfile::tempfile().unwrap();
+        let properties = crate::permanent_parquet::writer_properties()
+            .set_compression(compression)
+            .set_dictionary_enabled(true)
+            .set_max_row_group_row_count(Some(ROWS))
+            .build();
+        let mut writer = ArrowWriter::try_new(
+            file.try_clone().unwrap(),
+            Arc::clone(&schema),
+            Some(properties),
+        )
+        .unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let builder = ParquetRecordBatchReaderBuilder::try_new(file.try_clone().unwrap()).unwrap();
+        let column = builder.metadata().row_group(0).column(0);
+        let dictionary_page = column
+            .dictionary_page_offset()
+            .expect("the writer dictionary-encodes the column");
+        assert!(dictionary_page >= 0);
+        let scratch_calls = Cell::new(0_usize);
+        let scratch = |_bytes: usize| {
+            scratch_calls.set(scratch_calls.get() + 1);
+            Ok(Box::new(()) as Box<dyn std::any::Any>)
+        };
+        let admission = parquet_resource_admission(
+            builder.metadata(),
+            PropertyOverlayLimits::default(),
+            &file,
+            &ReadCounts::new(false),
+            None,
+            BATCH_ROWS,
+            true,
+            corrupt,
+            Some(&scratch),
+        )
+        .unwrap();
+        // The dictionary page is read once, under admitted scratch.
+        assert_eq!(scratch_calls.get(), 1);
+        let values = u64::try_from(ROWS * PER_ROW).unwrap();
+        let uncompressed = u64::try_from(column.uncompressed_size()).unwrap();
+        let longest = if shared_long {
+            u64::try_from(long.len()).unwrap()
+        } else {
+            u64::try_from("person2999-2@example.org".len()).unwrap()
+        };
+        // Sound: every decoded value fits the admitted per-value payload.
+        assert!(admission.with_codec >= values * longest);
+        // Bounded: the whole page per value would be hundreds of MiB here.
+        assert!(
+            admission.with_codec <= uncompressed * 4 + values * (longest + 64) + 1024 * 1024,
+            "{compression:?} shared_long={shared_long}: {} bytes admitted",
+            admission.with_codec
+        );
+        // The page-per-value bound this replaces is far larger.
+        assert!(16 * admission.with_codec < uncompressed * values);
+        let decoded = builder
+            .with_batch_size(BATCH_ROWS)
+            .build()
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            arrow::compute::concat_batches(&schema, &decoded).unwrap(),
+            batch
+        );
+    }
+}
+
+/// Replay has no pool: its dictionary audit is charged against the replay
+/// byte budget and refused, before decoding, when it does not fit.
+#[test]
+fn replay_dictionary_audit_is_charged_to_the_replay_budget() {
+    use arrow::array::{ListBuilder, StringBuilder};
+    use parquet::basic::{Compression, ZstdLevel};
+
+    let mut lists = ListBuilder::new(StringBuilder::new());
+    for row in 0..200 {
+        lists
+            .values()
+            .append_value(format!("person{row}@example.org"));
+        lists.append(true);
+    }
+    let values: ArrayRef = Arc::new(lists.finish());
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "email",
+        values.data_type().clone(),
+        false,
+    )]));
+    let batch = RecordBatch::try_new(Arc::clone(&schema), vec![values]).unwrap();
+    let file = tempfile::tempfile().unwrap();
+    let properties = crate::permanent_parquet::writer_properties()
+        .set_compression(Compression::ZSTD(ZstdLevel::try_new(1).unwrap()))
+        .set_dictionary_enabled(true)
+        .build();
+    let mut writer =
+        ArrowWriter::try_new(file.try_clone().unwrap(), schema, Some(properties)).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    let builder = ParquetRecordBatchReaderBuilder::try_new(file.try_clone().unwrap()).unwrap();
+    assert!(
+        builder
+            .metadata()
+            .row_group(0)
+            .column(0)
+            .dictionary_page_offset()
+            .is_some()
+    );
+    // The page fits the per-page bound, but the decoder window, zstd buffers
+    // and context of its audit do not fit what the budget leaves.
+    let error =
+        replay_parquet_reader_reservation(builder.metadata(), &file, 512 * 1024, 2).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("replay dictionary audit exceeds memory budget"),
+        "{error}"
+    );
+    replay_parquet_reader_reservation(builder.metadata(), &file, 8 * 1024 * 1024, 2).unwrap();
+}
+
+/// A dictionary page whose declared values run past its body is corrupt
+/// before any decoder state is admitted.
+#[test]
+fn dictionary_entry_beyond_page_bytes_is_corrupt() {
+    let mut body = Vec::new();
+    body.extend_from_slice(&3_u32.to_le_bytes());
+    body.extend_from_slice(b"abc");
+    body.extend_from_slice(&100_u32.to_le_bytes());
+    body.extend_from_slice(b"short");
+    let page = DictionaryPage {
+        body: 0,
+        compressed: body.len() as u64,
+        uncompressed: body.len() as u64,
+        values: 2,
+        compression: parquet::basic::Compression::UNCOMPRESSED,
+    };
+    let error = longest_plain_value(body.as_slice(), &page).unwrap_err();
+    assert!(
+        error.to_string().contains("exceeds its page bytes"),
+        "{error}"
+    );
+    let page = DictionaryPage {
+        uncompressed: 1024,
+        ..page
+    };
+    let error = longest_plain_value(body.as_slice(), &page).unwrap_err();
+    assert!(error.to_string().contains("ends before"), "{error}");
+    let page = DictionaryPage { values: 1, ..page };
+    assert_eq!(
+        longest_plain_value(body.as_slice(), &page).unwrap(),
+        Some(3)
+    );
 }
