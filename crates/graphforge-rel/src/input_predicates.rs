@@ -105,6 +105,16 @@ pub(crate) fn total_predicate(expr: &Expr, schema: &DFSchema) -> bool {
                     .is_some_and(primitive)
                 && atom_type(&function.args[0], schema) == atom_type(&function.args[1], schema)
         }
+        // `date(m.creationDate) = date($day)`: Cypher equality never fails on
+        // two dates (it compares their components, null where either is
+        // null), so the comparison is as total as its operands.
+        Expr::ScalarFunction(function) if crate::expr::is_cypher_equality(function) => {
+            function.args.len() == 2
+                && function
+                    .args
+                    .iter()
+                    .all(|operand| crate::expr::is_total_date_value(operand, schema))
+        }
         // A label test is `array_has(<node>.type_ids, <type id>)`: it yields
         // true, false or NULL for every row and cannot fail, so a disjunction
         // of such tests is as total as its operands. `OR` evaluates both

@@ -712,7 +712,7 @@ fn predicate_work_does_not_grow_with_the_graph() {
 /// identities the identity-only expansion reads. Nothing in a project built by
 /// Cypher `CREATE` does.
 #[test]
-fn the_seeded_expansion_reads_identities_without_touching_edges_or_nodes() {
+fn the_seeded_expansion_between_bound_nodes_reads_no_edges_nodes_or_identities() {
     let dir = tempfile::TempDir::new().expect("temp dir");
     let path = dir.path().join("state");
     bulk_fixture::generate_bulk_graph_with_properties(&path, 64, 2, false);
@@ -728,6 +728,7 @@ fn the_seeded_expansion_reads_identities_without_touching_edges_or_nodes() {
     let text = plan.join("\n");
     let seeded = seeded_expansion(&plan);
     assert!(seeded.contains("identity=v4"), "{seeded}\n{text}");
+    assert!(seeded.contains("bound_destination="), "{seeded}\n{text}");
     assert_eq!(number_after(seeded, "projection="), 3, "{text}");
     assert_eq!(join_keys(&plan), 2, "{text}");
 
@@ -758,14 +759,15 @@ fn the_seeded_expansion_reads_identities_without_touching_edges_or_nodes() {
     assert_eq!(seeded_hops.len(), 1, "{:?}", work.hops);
     let hop = seeded_hops[0].1;
     assert_eq!(hop.input_rows, 2, "{hop:?}");
-    assert_eq!(hop.candidates_generated, 4, "{hop:?}");
+    // Both ends are bound, so only an edge back to `a` is a candidate, and
+    // neither node has one.
+    assert_eq!(hop.candidates_generated, 0, "{hop:?}");
     assert_eq!(hop.edge_reads_started, 0, "{hop:?}");
     assert_eq!(hop.edge_full_reads, 0, "{hop:?}");
     assert_eq!(hop.node_reads_started, 0, "{hop:?}");
     assert_eq!(hop.node_full_reads, 0, "{hop:?}");
     assert_eq!(hop.edge_projected_columns, 0, "{hop:?}");
     assert_eq!(hop.node_projected_columns, 0, "{hop:?}");
-    // The identities come from the ordinal ranges the base expansion already
-    // read, or from one read of their own.
-    assert!(hop.identity_ranges_selected > 0, "{hop:?}");
+    // With no candidate there is no destination identity to read.
+    assert_eq!(hop.identity_ranges_selected, 0, "{hop:?}");
 }

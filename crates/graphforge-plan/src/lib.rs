@@ -62,6 +62,7 @@ macro_rules! impl_partial_ord {
 pub mod fast_path;
 
 mod anchored_expansion;
+mod seeded_join_columns;
 pub use anchored_expansion::AnchoredExpansionNode;
 
 // ---------------------------------------------------------------------------
@@ -604,10 +605,24 @@ pub struct ExpandNode {
     /// exposing it would send it through rules that resolve columns against the
     /// input.
     pub edge_predicate: Option<Expr>,
+    /// Qualifier of an input column pair (`<alias>.node_id`) holding a node the
+    /// reached destination must equal. The lowerer filters on that equality
+    /// directly above this node, so it never changes a result; naming it here
+    /// lets the traversal skip every other neighbour before it materialises a
+    /// row for it. `None` when the destination is not already bound.
+    pub bound_destination: Option<String>,
     schema: DFSchemaRef,
 }
 
 impl ExpandNode {
+    /// Declare the input node the reached destination must equal; see
+    /// [`Self::bound_destination`].
+    #[must_use]
+    pub fn with_bound_destination(mut self, alias: Option<String>) -> Self {
+        self.bound_destination = alias;
+        self
+    }
+
     /// Attach semantic assumptions without any execution authority.
     #[must_use]
     pub fn with_read_contract(mut self, contract: Option<GraphReadContract>) -> Self {
@@ -679,6 +694,7 @@ impl ExpandNode {
             read_contract: None,
             edge_prop_count,
             edge_predicate: None,
+            bound_destination: None,
             schema,
         }
     }
@@ -762,7 +778,8 @@ impl UserDefinedLogicalNodeCore for ExpandNode {
     }
 
     /// The input columns the expansion needs: the ones its parent reads, which
-    /// it passes through, and the seed's node id, which it reads itself. Without
+    /// it passes through, the seed's node id, which it reads itself, and the
+    /// bound destination's node id, which it compares neighbours with. Without
     /// this DataFusion keeps every input column, so a property join feeding an
     /// expansion decoded every property of the anchor (#1931).
     fn necessary_children_exprs(&self, output_columns: &[usize]) -> Option<Vec<Vec<usize>>> {
@@ -771,11 +788,20 @@ impl UserDefinedLogicalNodeCore for ExpandNode {
             Some(&TableReference::bare(format!("var_{}", self.src_var))),
             "node_id",
         )?;
+        let bound_destination =
+            match &self.bound_destination {
+                Some(alias) => Some(self.input.schema().index_of_column_by_name(
+                    Some(&TableReference::bare(alias.as_str())),
+                    "node_id",
+                )?),
+                None => None,
+            };
         let mut needed: Vec<usize> = output_columns
             .iter()
             .copied()
             .filter(|index| *index < input_width)
             .chain(std::iter::once(seed))
+            .chain(bound_destination)
             .collect();
         needed.sort_unstable();
         needed.dedup();
@@ -821,7 +847,8 @@ impl UserDefinedLogicalNodeCore for ExpandNode {
             dst_fields,
         )
         .with_read_contract(self.read_contract.clone())
-        .with_edge_predicate(self.edge_predicate.clone()))
+        .with_edge_predicate(self.edge_predicate.clone())
+        .with_bound_destination(self.bound_destination.clone()))
     }
 }
 
@@ -960,21 +987,32 @@ impl UserDefinedLogicalNodeCore for OptionalMatchNode {
         write!(f, "OptionalMatch: keys={}", self.join_keys.len())
     }
 
+    /// See [`seeded_join_columns`].
+    fn necessary_children_exprs(&self, output_columns: &[usize]) -> Option<Vec<Vec<usize>>> {
+        Some(seeded_join_columns::necessary_columns(
+            self.outer.schema().fields().len(),
+            &self.join_keys,
+            &self.inner_keep_idx,
+            output_columns,
+        ))
+    }
+
     fn with_exprs_and_inputs(
         &self,
         _exprs: Vec<Expr>,
         mut inputs: Vec<LogicalPlan>,
     ) -> DfResult<Self> {
-        // Only the inputs can change here; the join keys and the kept-inner
-        // column indices are preserved (the schema is rebuilt from them).
+        // Projection pruning may have narrowed the inputs.
         let optional = Arc::new(inputs.pop().unwrap_or_else(|| (*self.optional).clone()));
         let outer = Arc::new(inputs.pop().unwrap_or_else(|| (*self.outer).clone()));
-        let node = Self::new(
-            outer,
-            optional,
-            self.join_keys.clone(),
-            self.inner_keep_idx.clone(),
-        );
+        let (join_keys, inner_keep_idx) = seeded_join_columns::resolve_after_pruning(
+            [&self.outer, &self.optional],
+            [&outer, &optional],
+            &self.join_keys,
+            &self.inner_keep_idx,
+            "OptionalMatch",
+        )?;
+        let node = Self::new(outer, optional, join_keys, inner_keep_idx);
         Ok(match self.correlated_seed {
             Some(seed) => node.with_correlated_seed(seed),
             None => node,
@@ -2051,6 +2089,8 @@ impl UserDefinedLogicalNodeCore for UnwindNode {
 
 #[cfg(test)]
 mod tests {
+    mod projection_pruning;
+
     use super::*;
     use datafusion::logical_expr::{Extension, LogicalPlan};
 

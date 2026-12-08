@@ -123,18 +123,36 @@ impl UserDefinedLogicalNodeCore for AnchoredExpansionNode {
         write!(f, "AnchoredExpansion: keys={}", self.join_keys.len())
     }
 
+    /// See [`crate::seeded_join_columns`].
+    fn necessary_children_exprs(&self, output_columns: &[usize]) -> Option<Vec<Vec<usize>>> {
+        Some(crate::seeded_join_columns::necessary_columns(
+            self.input.schema().fields().len(),
+            &self.join_keys,
+            &self.expansion_keep_idx,
+            output_columns,
+        ))
+    }
+
     fn with_exprs_and_inputs(
         &self,
         _exprs: Vec<Expr>,
         mut inputs: Vec<LogicalPlan>,
     ) -> DfResult<Self> {
+        // Projection pruning may have narrowed the inputs.
         let expansion = Arc::new(inputs.pop().unwrap_or_else(|| (*self.expansion).clone()));
         let input = Arc::new(inputs.pop().unwrap_or_else(|| (*self.input).clone()));
+        let (join_keys, expansion_keep_idx) = crate::seeded_join_columns::resolve_after_pruning(
+            [&self.input, &self.expansion],
+            [&input, &expansion],
+            &self.join_keys,
+            &self.expansion_keep_idx,
+            "AnchoredExpansion",
+        )?;
         Ok(Self::new(
             input,
             expansion,
-            self.join_keys.clone(),
-            self.expansion_keep_idx.clone(),
+            join_keys,
+            expansion_keep_idx,
             self.seed,
         ))
     }

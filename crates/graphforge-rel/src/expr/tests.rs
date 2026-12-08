@@ -2046,3 +2046,50 @@ pub(in crate::expr) mod values {
         ])
     }
 }
+
+#[test]
+fn an_equality_of_dates_of_temporal_values_is_total_and_rejects_nulls() {
+    use datafusion::common::{Column, DFSchema, TableReference};
+
+    let schema = DFSchema::try_from_qualified_schema(
+        "var_0",
+        &datafusion::arrow::datatypes::Schema::new(vec![
+            Field::new("creationDate", datetime_scalar(None).data_type(), true),
+            Field::new("birthday", date_scalar(None).data_type(), true),
+            Field::new("label", DataType::Utf8, true),
+        ]),
+    )
+    .unwrap();
+    let column =
+        |name: &str| DfExpr::Column(Column::new(Some(TableReference::bare("var_0")), name));
+    let day = DfExpr::Literal(date_scalar(Some(15_620)), None);
+
+    // `date(m.creationDate)`, a date column and a date literal are dates
+    // that no row can make fail.
+    for total in [
+        CYPHER_DATE.call(vec![column("creationDate")]),
+        CYPHER_DATE.call(vec![column("birthday")]),
+        column("birthday"),
+        day.clone(),
+    ] {
+        assert!(is_total_date_value(&total, &schema), "{total}");
+    }
+    // A string is parsed, and a datetime is not a date.
+    for partial in [
+        CYPHER_DATE.call(vec![column("label")]),
+        column("creationDate"),
+        DfExpr::Literal(date_scalar(None), None),
+    ] {
+        assert!(!is_total_date_value(&partial, &schema), "{partial}");
+    }
+
+    let equality = CYPHER_EQ.call(vec![CYPHER_DATE.call(vec![column("creationDate")]), day]);
+    let DfExpr::ScalarFunction(function) = &equality else {
+        panic!("{equality}");
+    };
+    assert!(is_cypher_equality(function));
+    // Both are null on a null argument, which lets DataFusion read a filter
+    // on the equality as rejecting rows a left join left unmatched.
+    assert!(function.func.is_strict());
+    assert!(CYPHER_DATE.is_strict());
+}
