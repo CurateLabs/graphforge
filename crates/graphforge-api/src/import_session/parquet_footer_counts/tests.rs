@@ -379,3 +379,79 @@ fn schema_elements_report_arrow_field_metadata() {
     assert!(element(&[0x6c, 0xec, 0x00, 0x00]));
     assert!(element(&[0x6c, 0x0c, 0x26, 0x00, 0x00]));
 }
+
+/// `empty_footer` with its row-group list replaced by `count` minimal row
+/// groups over the single INT32 leaf. Only the first row group carries the
+/// optional i16 ordinal, which parquet 60.2 accepts as written.
+fn footer_with_row_groups(count: u64) -> Vec<u8> {
+    let mut wire = Wire(empty_footer());
+    wire.0.truncate(wire.0.len() - 2); // retain the row_groups field header
+    wire.byte(0xfc); // list<struct> with a varint count
+    wire.vlq(count);
+    for index in 0..count {
+        wire.byte(0x19); // RowGroup.columns, field 1
+        wire.byte(0x1c); // one ColumnChunk
+        wire.byte(0x26); // ColumnChunk.file_offset, field 2
+        wire.signed(0);
+        wire.byte(0x1c); // ColumnChunk.meta_data, field 3
+        wire.byte(0x15); // ColumnMetaData.type INT32
+        wire.signed(1);
+        wire.byte(0x19); // encodings
+        wire.byte(0);
+        wire.byte(0x19); // path_in_schema
+        wire.byte(0);
+        wire.byte(0x15); // codec
+        wire.signed(0);
+        wire.byte(0x16); // num_values
+        wire.signed(0);
+        wire.byte(0x16); // total_uncompressed_size
+        wire.signed(0);
+        wire.byte(0x16); // total_compressed_size
+        wire.signed(0);
+        wire.byte(0x26); // data_page_offset, field 9
+        wire.signed(0);
+        wire.byte(0); // ColumnMetaData STOP
+        wire.byte(0); // ColumnChunk STOP
+        wire.byte(0x16); // RowGroup.total_byte_size, field 2
+        wire.signed(0);
+        wire.byte(0x16); // RowGroup.num_rows, field 3
+        wire.signed(0);
+        if index == 0 {
+            wire.byte(0x44); // RowGroup.ordinal, field 7: i16
+            wire.signed(0);
+        }
+        wire.byte(0); // RowGroup STOP
+    }
+    wire.byte(0); // FileMetaData STOP
+    wire.0
+}
+
+#[test]
+fn row_group_counts_beyond_i16_are_admitted_like_the_native_reader() {
+    let count = u64::try_from(i16::MAX).unwrap() + 2;
+    let footer = footer_with_row_groups(count);
+
+    let native = parquet::file::metadata::ParquetMetaDataReader::decode_metadata(&footer).unwrap();
+    assert_eq!(native.num_row_groups(), usize::try_from(count).unwrap());
+
+    let facts = preflight(&footer, 1 << 30, None).unwrap();
+    assert_eq!(facts.row_groups, count);
+
+    // A budget too small for the row groups is a resource refusal, not a
+    // malformed footer.
+    assert_resource_limit(
+        preflight(&footer, facts.retained_bytes().unwrap() / 2, None).unwrap_err(),
+    );
+}
+
+#[test]
+fn row_group_counts_above_i32_are_refused() {
+    let mut footer = empty_footer();
+    footer.truncate(footer.len() - 2); // retain the row_groups field header
+    let mut wire = Wire(footer);
+    wire.byte(0xfc);
+    wire.vlq(u64::try_from(i32::MAX).unwrap() + 1);
+    wire.byte(0);
+    assert_storage_error(preflight(&wire.0, u64::MAX, None).unwrap_err());
+    assert!(parquet::file::metadata::ParquetMetaDataReader::decode_metadata(&wire.0).is_err());
+}
