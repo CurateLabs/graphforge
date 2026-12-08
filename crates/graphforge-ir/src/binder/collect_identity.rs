@@ -18,12 +18,17 @@
 //! * `<node> IN list`, `NOT <node> IN list`, where `<node>` is a variable the
 //!   plan proves is always a node;
 //! * `size(list)`;
-//! * `count(list)`.
+//! * `count(list)`;
+//! * forwarding the bare list through `WITH list` or `WITH list AS alias`
+//!   (`WITH *` included), to a variable whose own uses are all identity-only.
+//!   A `WITH` only carries the list to later clauses; `DISTINCT` and the
+//!   correlated seed of a later subquery compare whole lists, and two lists
+//!   of nodes from one statement are equal exactly when their identities
+//!   are, since one node has one value within a statement.
 //!
 //! Every other reference to the list variable (UNWIND, list comprehension,
-//! quantifier, indexing, any function other than `size`, projection,
-//! property access, comparison, a pass-through `WITH list`, ...) keeps the
-//! full collect. So does a list referenced from an `EXISTS`/pattern
+//! quantifier, indexing, any function other than `size`, a `RETURN` or an
+//! aggregate key, property access, comparison, ...) keeps the full collect. So does a list referenced from an `EXISTS`/pattern
 //! comprehension child plan, and any plan containing a write operator.
 //!
 //! # Why the rewrite does not change a result
@@ -133,6 +138,11 @@ struct Census {
     /// Variables named in a non-expression operator field or defined by a
     /// projection; such a variable is never a collect candidate.
     claimed: HashSet<VarId>,
+    /// How many times each claimed variable is named or defined.
+    definitions: HashMap<VarId, u32>,
+    /// `from -> to`: a `WITH` forwards the bare variable `from` as `to`,
+    /// where uses count. Unlike other reads, it does not read `from` itself.
+    forwards: Vec<(VarId, VarId)>,
     /// Variables referenced by an expression in a way that reads the value.
     read: HashSet<VarId>,
     /// `size(v)` / `count(v)` uses of `v`, and settled `x IN v` uses.
@@ -172,7 +182,7 @@ impl Census {
                 distinct: _,
                 where_predicate,
             } => {
-                self.walk_items(arena, items, counting);
+                self.walk_with_items(arena, items, counting);
                 if let Some(predicate) = where_predicate {
                     self.walk_expr(arena, *predicate, counting);
                 }
@@ -255,7 +265,7 @@ impl Census {
         match op {
             GraphOp::NodeScan { var, ty: _ } => {
                 self.node_bound.insert(*var);
-                self.claimed.insert(*var);
+                self.claim(*var);
             }
             GraphOp::EdgeScan { var, ty: _ } | GraphOp::TypedEdgeScan { var, rel_ty: _ } => {
                 self.define_non_node(*var);
@@ -271,8 +281,8 @@ impl Census {
             } => {
                 self.node_bound.insert(*src);
                 self.node_bound.insert(*dst);
-                self.claimed.insert(*src);
-                self.claimed.insert(*dst);
+                self.claim(*src);
+                self.claim(*dst);
                 self.define_non_node(*edge);
             }
             GraphOp::RelationshipUnique { edge, prior_edges } => {
@@ -298,7 +308,7 @@ impl Census {
             let Some(Some(out)) = group_vars.get(index) else {
                 continue;
             };
-            self.claimed.insert(*out);
+            self.claim(*out);
             match arena.get(*key) {
                 IrExpr::VarRef(from) => self.pass_through.push((*from, *out)),
                 _ => {
@@ -325,9 +335,36 @@ impl Census {
         }
     }
 
+    fn claim(&mut self, var: VarId) {
+        self.claimed.insert(var);
+        *self.definitions.entry(var).or_insert(0) += 1;
+    }
+
+    /// A `WITH`'s items: a bare variable it forwards is recorded as a forward
+    /// where uses count, not as a read; everything else as in
+    /// [`Self::walk_items`].
+    fn walk_with_items(&mut self, arena: &ExprArena, items: &[ProjectItem], counting: bool) {
+        for item in items {
+            if counting
+                && let IrExpr::VarRef(from) = arena.get(item.expr)
+                && let Some(out) = item.out_var
+            {
+                // A `WITH` that keeps a variable under its own id leaves its
+                // value and its later uses as they were.
+                if *from != out {
+                    self.claim(out);
+                    self.pass_through.push((*from, out));
+                    self.forwards.push((*from, out));
+                }
+            } else {
+                self.walk_items(arena, std::slice::from_ref(item), counting);
+            }
+        }
+    }
+
     fn define_non_node(&mut self, var: VarId) {
         self.not_node.insert(var);
-        self.claimed.insert(var);
+        self.claim(var);
     }
 
     fn walk_items(&mut self, arena: &ExprArena, items: &[ProjectItem], counting: bool) {
@@ -336,7 +373,7 @@ impl Census {
             let Some(out) = item.out_var else {
                 continue;
             };
-            self.claimed.insert(out);
+            self.claim(out);
             match arena.get(item.expr) {
                 IrExpr::VarRef(from) => self.pass_through.push((*from, out)),
                 _ => {
@@ -464,9 +501,30 @@ impl Census {
     fn qualifies(&self, list_var: VarId, node_var: VarId) -> bool {
         self.aggregate_defs.get(&list_var) == Some(&1)
             && !self.claimed.contains(&list_var)
-            && !self.read.contains(&list_var)
-            && self.identity_uses.get(&list_var).is_some_and(|n| *n > 0)
+            && self
+                .identity_only_uses(list_var, &mut HashSet::new())
+                .is_some_and(|n| n > 0)
             && self.node_only.contains(&node_var)
+    }
+
+    /// The identity-only uses of `var` and of every variable a `WITH`
+    /// forwards it to, or `None` when any of them is read otherwise, or a
+    /// forwarded variable is also defined or named elsewhere.
+    fn identity_only_uses(&self, var: VarId, seen: &mut HashSet<VarId>) -> Option<u32> {
+        if !seen.insert(var) || self.read.contains(&var) {
+            return None;
+        }
+        let mut uses = self.identity_uses.get(&var).copied().unwrap_or(0);
+        for &(from, to) in &self.forwards {
+            if from != var {
+                continue;
+            }
+            if self.definitions.get(&to) != Some(&1) {
+                return None;
+            }
+            uses = uses.checked_add(self.identity_only_uses(to, seen)?)?;
+        }
+        Some(uses)
     }
 }
 

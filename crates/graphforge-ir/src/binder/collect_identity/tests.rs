@@ -258,16 +258,47 @@ fn returning_a_wrapping_of_the_list_keeps_the_whole_node() {
 }
 
 #[test]
-fn forwarding_the_list_through_with_keeps_the_whole_node() {
-    assert_whole("WITH f, ps RETURN f.id AS f, size(ps) AS n");
-    assert_whole("WITH f, ps AS qs RETURN f.id AS f, size(qs) AS n");
-    assert_whole("WITH f, ps AS qs WITH f, qs AS rs RETURN f.id AS f, size(rs) AS n");
+fn forwarding_the_list_to_identity_uses_is_identity_only() {
+    for rest in [
+        "WITH f, ps RETURN f.id AS f, size(ps) AS n",
+        "WITH f, ps AS qs RETURN f.id AS f, size(qs) AS n",
+        "WITH f, ps AS qs WITH f, qs AS rs RETURN f.id AS f, size(rs) AS n",
+        "WITH DISTINCT ps MATCH (q:Person) WHERE q IN ps RETURN q.id AS q",
+        "WITH * RETURN f.id AS f, size(ps) AS n",
+    ] {
+        assert_members(rest, &[Identity]);
+    }
+}
+
+/// The LDBC SNB BI4 shape: the list filters one MATCH, is forwarded with the
+/// matched node by `WITH DISTINCT`, and filters an OPTIONAL MATCH after it.
+#[test]
+fn forwarding_the_list_to_a_later_membership_test_is_identity_only() {
+    assert_collected(
+        "MATCH (f:Forum) WITH collect(f) AS top \
+         MATCH (t:Forum)-[:HAS_MEMBER]->(p:Person) WHERE t IN top \
+         WITH DISTINCT top, p \
+         OPTIONAL MATCH (g:Forum)-[:CONTAINER_OF]->(:Post)<-[:REPLY_OF*0..]-(m)-[:HAS_CREATOR]->(p) \
+         WHERE g IN top \
+         WITH p, count(DISTINCT m) AS c RETURN p.id AS id, c",
+        &[Identity],
+    );
+}
+
+#[test]
+fn forwarding_the_list_to_a_whole_read_keeps_the_whole_node() {
+    assert_whole("WITH f, ps RETURN ps");
+    assert_whole("WITH f, ps AS qs RETURN qs");
+    assert_whole("WITH f, ps AS qs WITH qs AS rs RETURN rs[0] AS first");
+    assert_whole("WITH ps AS qs UNWIND qs AS q RETURN q.id AS q");
+    assert_whole("WITH ps AS qs RETURN qs, count(*) AS n");
+    assert_whole("WITH DISTINCT ps AS qs RETURN size(qs) AS n, qs");
 }
 
 #[test]
 fn star_projection_keeps_the_whole_node() {
     assert_whole("RETURN *");
-    assert_whole("WITH * RETURN f.id AS f, size(ps) AS n");
+    assert_whole("WITH * RETURN *");
 }
 
 #[test]

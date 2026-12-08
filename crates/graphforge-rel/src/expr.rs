@@ -97,6 +97,40 @@ pub(crate) fn is_cypher_equality(
     *function.func == *CYPHER_EQ
 }
 
+/// Whether `function` is Cypher list membership (`x IN list`) that every row
+/// evaluates without failing: `cypher_in` over two columns (a list collected by
+/// a `WITH` is an unqualified one) or non-null literals whose types hold no
+/// heterogeneous (tagged) values.
+///
+/// Membership compares each list element with Cypher equality and yields
+/// true, false or null; a value it cannot read becomes null rather than an
+/// error. Only validating a tagged operand can fail, so without one no row can
+/// make it fail.
+pub(crate) fn is_total_membership(
+    function: &datafusion::logical_expr::expr::ScalarFunction,
+    schema: &datafusion::common::DFSchema,
+) -> bool {
+    let untagged_atom = |expr: &DfExpr| {
+        let data_type = match expr {
+            DfExpr::Column(_) => expr.get_type(schema).ok(),
+            DfExpr::Literal(value, _) if !value.is_null() => Some(value.data_type()),
+            _ => None,
+        };
+        data_type.is_some_and(|data_type| {
+            graphforge_value::heterogeneous::contains_heterogeneous(&data_type)
+                .is_ok_and(|tagged| !tagged)
+        })
+    };
+    *function.func == *CYPHER_IN
+        && matches!(function.args.as_slice(), [value, list] if untagged_atom(value) && untagged_atom(list))
+}
+
+/// `value IN list` as the lowerer emits it.
+#[cfg(test)]
+pub(crate) fn cypher_in(value: DfExpr, list: DfExpr) -> DfExpr {
+    CYPHER_IN.call(vec![value, list])
+}
+
 /// Whether `expr` is a date that every row evaluates without failing: a date
 /// column or literal, or `date(v)` of a date, local datetime or datetime column
 /// or literal `v`.
