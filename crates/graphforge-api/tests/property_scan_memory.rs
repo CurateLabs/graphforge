@@ -192,3 +192,97 @@ fn property_predicate_count_uses_query_pool_and_fitting_reopen_is_exact() {
         .unwrap();
     assert_eq!(payload.value(0), text);
 }
+
+/// A list-of-strings property (an email or language list) is stored as a
+/// repeated dictionary-encoded column. Reading it admits each value at the
+/// dictionary's longest entry, so a narrow anchored read fits a small pool
+/// instead of asking for the dictionary page once per stored value.
+#[test]
+fn repeated_string_property_scan_fits_small_pool_and_returns_rows() {
+    use arrow::array::{ListArray, ListBuilder, StringBuilder};
+
+    const PEOPLE: usize = 3_000;
+    const EMAILS: usize = 3;
+    let email = |row: usize, slot: usize| format!("person{row}-{slot}@example.org");
+    let root = tempfile::tempdir().unwrap();
+    let forge = GraphForge::new(Some(root.path().to_str().unwrap())).unwrap();
+    let mut fields = CONSTRUCTION_NODE_SCHEMA.fields().to_vec();
+    fields.push(Arc::new(Field::new("id", DataType::Int64, false)));
+    let mut emails = ListBuilder::new(StringBuilder::new());
+    for row in 0..PEOPLE {
+        for slot in 0..EMAILS {
+            emails.values().append_value(email(row, slot));
+        }
+        emails.append(true);
+    }
+    let emails = emails.finish();
+    fields.push(Arc::new(Field::new(
+        "email",
+        emails.data_type().clone(),
+        false,
+    )));
+    let schema = Arc::new(Schema::new(fields));
+    let mut uuids = FixedSizeBinaryBuilder::with_capacity(PEOPLE, 16);
+    for row in 0..PEOPLE {
+        uuids.append_value((row as u128 + 1).to_be_bytes()).unwrap();
+    }
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(uuids.finish()) as ArrayRef,
+            Arc::new(StringArray::from(vec!["Person"; PEOPLE])),
+            Arc::new(Int64Array::from_iter_values(0..PEOPLE as i64)),
+            Arc::new(emails),
+        ],
+    )
+    .unwrap();
+    let mut construction = forge
+        .begin_graph_construction(GraphConstructionBudgets::default())
+        .unwrap();
+    construction.append_nodes("people", &batch).unwrap();
+    construction.seal_and_publish().unwrap();
+    drop(forge);
+
+    let reader = open(root.path(), 64 * 1024 * 1024);
+    let result = reader
+        .execute(
+            "MATCH (p:Person) WHERE p.id IN [7, 2999] \
+             RETURN p.id AS id, p.email AS email ORDER BY id",
+        )
+        .unwrap();
+    let mut actual = Vec::new();
+    for batch in &result.batches {
+        let ids = batch
+            .column_by_name("id")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        let lists = batch
+            .column_by_name("email")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<ListArray>()
+            .unwrap();
+        for row in 0..batch.num_rows() {
+            let values = lists.value(row);
+            let values = values.as_any().downcast_ref::<StringArray>().unwrap();
+            actual.push((
+                ids.value(row),
+                (0..values.len())
+                    .map(|slot| values.value(slot).to_owned())
+                    .collect::<Vec<_>>(),
+            ));
+        }
+    }
+    let expected = [7_usize, 2999]
+        .into_iter()
+        .map(|row| {
+            (
+                row as i64,
+                (0..EMAILS).map(|slot| email(row, slot)).collect::<Vec<_>>(),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(actual, expected);
+}

@@ -573,6 +573,7 @@ fn read_property_targets_admitted(
                 targeted_batch_rows,
                 true,
                 replay_decoder_limit,
+                None,
             )?;
             // Outer authority builder, validation builder, and active reader
             // may coexist; account metadata independently from page buffers.
@@ -589,6 +590,10 @@ fn read_property_targets_admitted(
             )?
         };
         if let (Some(query), Some(memory)) = (query, fragment_memory.as_mut()) {
+            let scratch = |bytes: usize| {
+                crate::edge_property_index::query_reserve(Some(query), bytes)
+                    .map(|grant| Box::new(grant) as Box<dyn std::any::Any>)
+            };
             let decoder = super::parquet_budget::parquet_resource_admission(
                 builder.metadata(),
                 limits,
@@ -598,6 +603,7 @@ fn read_property_targets_admitted(
                 targeted_batch_rows,
                 true,
                 corrupt,
+                Some(&scratch),
             )?;
             memory
                 .grow(

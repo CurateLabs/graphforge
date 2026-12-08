@@ -382,6 +382,7 @@ pub(super) fn validate_parquet_resource_admission(
         admitted_batch_rows(limits),
         false,
         corrupt,
+        None,
     )?
     .decoded)
 }
@@ -430,6 +431,7 @@ pub(crate) fn replay_parquet_reader_reservation(
         batch_rows,
         true,
         replay_decoder_limit,
+        None,
     )?;
     let bytes = usize::try_from(admission.with_codec)
         .map_err(|_| replay_decoder_limit("replay decoder reservation overflows"))?;
@@ -455,6 +457,7 @@ pub(super) fn parquet_resource_admission(
     batch_rows: usize,
     include_codec: bool,
     limit_error: fn(&str) -> GfError,
+    scratch: ScratchAdmission<'_>,
 ) -> Result<ParquetDecoderMemory, GfError> {
     const MAX_PAGE_HEADER_BYTES: usize = 64 * 1024;
     let max_page_bytes = limits.max_buffered_bytes / 4;
@@ -485,6 +488,8 @@ pub(super) fn parquet_resource_admission(
             let selected = projected_columns.is_none_or(|columns| columns.contains(&column_index));
             let mut plain_byte_pages = true;
             let mut dictionary_exposure = 0_u64;
+            // The longest value any dictionary page of this chunk holds.
+            let mut dictionary_value = 0_u64;
             let mut data_exposure = 0_u64;
             let mut compressed_dictionary = 0_u64;
             let mut compressed_data = 0_u64;
@@ -578,6 +583,24 @@ pub(super) fn parquet_resource_admission(
                                     "property dictionary value count exceeds its page bytes",
                                 ));
                             }
+                            if include_codec {
+                                let body = position.checked_add(header_bytes).ok_or_else(|| {
+                                    corrupt("property dictionary page offset overflows")
+                                })?;
+                                let longest = longest_dictionary_value(
+                                    file,
+                                    counts,
+                                    &DictionaryPage {
+                                        body,
+                                        compressed: compressed_page,
+                                        uncompressed: uncompressed_page,
+                                        values,
+                                        compression: column.compression(),
+                                    },
+                                    scratch,
+                                )?;
+                                dictionary_value = dictionary_value.max(longest);
+                            }
                         }
                         dictionary_exposure = dictionary_exposure.max(uncompressed_page);
                         compressed_dictionary = compressed_dictionary.max(compressed_page);
@@ -646,8 +669,11 @@ pub(super) fn parquet_resource_admission(
                         ),
                         parquet::basic::Type::BYTE_ARRAY => None,
                     };
+                    // A dictionary-encoded byte value copies one dictionary
+                    // entry into the returned array, so each value costs at
+                    // most the longest entry the chunk's dictionary holds.
                     let payload = width.map_or_else(
-                        || uncompressed.saturating_add(dictionary_exposure.saturating_mul(values)),
+                        || uncompressed.saturating_add(dictionary_value.saturating_mul(values)),
                         |width| values.saturating_mul(width),
                     );
                     // ArrayReader retains definition/repetition vectors after
@@ -811,6 +837,122 @@ pub(super) fn parquet_resource_admission(
         memory_with_codec: memory_with_codec_bytes,
         memory_retained: memory_retained_bytes,
     })
+}
+
+/// Admits transient memory an admission audit uses and releases it on drop.
+///
+/// Query readers pass their pool. `None` is for callers without one: replay
+/// funds the audit from its own decoder envelope (the window is at most twice
+/// the per-page bound, half the replay budget, and is released before any
+/// decoder state exists), and validation reads no dictionary.
+pub(super) type ScratchAdmission<'a> =
+    Option<&'a dyn Fn(usize) -> Result<Box<dyn std::any::Any>, GfError>>;
+
+/// One authenticated BYTE_ARRAY dictionary page whose values admission measures.
+struct DictionaryPage {
+    /// File offset of the page body, just past its header.
+    body: u64,
+    compressed: u64,
+    uncompressed: u64,
+    /// Entries the page header declares.
+    values: u64,
+    compression: parquet::basic::Compression,
+}
+
+/// The longest value a PLAIN BYTE_ARRAY dictionary page holds.
+///
+/// A dictionary-encoded byte value copies one dictionary entry, so this is
+/// what each decoded value can cost. The page's uncompressed size is a sound
+/// but loose bound on it: a repeated column multiplies it by every value of
+/// the chunk. The audit streams the body through a fixed stack buffer. A ZSTD
+/// body decodes in a window no larger than the power of two covering the
+/// page's declared size, admitted through `scratch` for the length of the scan.
+///
+/// A body that ends before its declared entries, or an entry that runs past
+/// the declared page size, is corrupt: the decoder reads the same entries.
+/// A body the audit cannot decode (another codec, or a frame whose window
+/// exceeds the declared page) keeps the page size as the bound.
+fn longest_dictionary_value(
+    file: &dyn PropertyRead,
+    counts: &ReadCounts,
+    page: &DictionaryPage,
+    scratch: ScratchAdmission<'_>,
+) -> Result<u64, GfError> {
+    let body = HeaderRead {
+        file,
+        position: page.body,
+        remaining: usize::try_from(page.compressed)
+            .map_err(|_| corrupt("property dictionary page size overflows"))?,
+        counts: counts.clone(),
+    };
+    let longest = match page.compression {
+        parquet::basic::Compression::UNCOMPRESSED => longest_plain_value(body, page)?,
+        parquet::basic::Compression::ZSTD(_) => {
+            // A single-segment frame, as Parquet writes each page, needs a
+            // window of exactly its content: the page's declared size.
+            let window_log = page
+                .uncompressed
+                .max(1)
+                .next_power_of_two()
+                .trailing_zeros()
+                .max(10);
+            let window = 1_usize
+                .checked_shl(window_log)
+                .ok_or_else(|| corrupt("property dictionary window overflows"))?;
+            // The window, zstd's input and block buffers, and its context.
+            let _scratch = scratch
+                .map(|admit| {
+                    admit(
+                        window
+                            .saturating_add(4 * 128 * 1024)
+                            .saturating_add(crate::permanent_parquet::ZSTD_DECODER_WORKSPACE),
+                    )
+                })
+                .transpose()?;
+            let Ok(mut decoder) = zstd::stream::read::Decoder::new(body) else {
+                return Ok(page.uncompressed);
+            };
+            if decoder.window_log_max(window_log).is_err() {
+                return Ok(page.uncompressed);
+            }
+            longest_plain_value(decoder.single_frame(), page)?
+        }
+        _ => None,
+    };
+    Ok(longest.unwrap_or(page.uncompressed))
+}
+
+/// `None` when the body cannot be read or decoded, as distinct from a decoded
+/// body whose entries contradict its header.
+fn longest_plain_value(mut body: impl Read, page: &DictionaryPage) -> Result<Option<u64>, GfError> {
+    let truncated = || corrupt("property dictionary page ends before its declared values");
+    let mut consumed = 0_u64;
+    let mut longest = 0_u64;
+    for _ in 0..page.values {
+        let mut length = [0_u8; 4];
+        match body.read_exact(&mut length) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
+                return Err(truncated());
+            }
+            Err(_) => return Ok(None),
+        }
+        let length = u64::from(u32::from_le_bytes(length));
+        consumed = consumed
+            .checked_add(4)
+            .and_then(|bytes| bytes.checked_add(length))
+            .filter(|bytes| *bytes <= page.uncompressed)
+            .ok_or_else(|| corrupt("property dictionary value exceeds its page bytes"))?;
+        let Ok(skipped) = std::io::copy(&mut body.by_ref().take(length), &mut std::io::sink())
+        else {
+            return Ok(None);
+        };
+        if skipped != length {
+            return Err(truncated());
+        }
+        longest = longest.max(length);
+    }
+    Ok(Some(longest))
 }
 
 /// A batch can start at the final row of any group, then consume up to B-1
