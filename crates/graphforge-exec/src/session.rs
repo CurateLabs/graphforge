@@ -527,6 +527,7 @@ pub(crate) fn session_runtime(
         if let Some(max) = resources.spill_max_bytes {
             files = files.with_max_temp_directory_size(max);
         }
+        files = files.with_max_spill_merge_fan_in(SPILL_MERGE_FAN_IN);
         // DataFusion decodes spill files without Arrow validation, so every
         // frame is validated before it reaches that decoder (#2354).
         let validated = crate::validated_spill::ValidatedSpillDisk::new(files)
@@ -551,6 +552,27 @@ pub(crate) fn session_runtime(
         spill_disk,
     })
 }
+
+/// The most sorted spill files one pass of DataFusion's multi-level merge
+/// reads at once: two, the narrowest pass it can make.
+///
+/// DataFusion 56 leaves the fan-in unbounded. A pass then admits its spill
+/// files one at a time, reserving two read buffers for each (twice its largest
+/// batch apiece), until the pool refuses one. A sort's partitions reach their
+/// final merges at about the same time, and the first to start took every
+/// byte the pool had left: in FinBench TCR2 two partitions selected about 19
+/// and 17 of their spill files, 618 MB and 553 MB of a 2 GB pool, and the next
+/// partition was refused the buffers of its first file, which fails the
+/// query. In BI16a the same selections held 226 to 985 MB per partition and
+/// starved a property scan and a sort's input (#2394).
+///
+/// At two files a pass holds at most twice what the narrowest pass needs, so
+/// every partition's merge is left the memory to make progress. A sort with
+/// more spill files merges them in more passes, each writing its output back
+/// to disk; the spill cap counts those files as it counts the others. The
+/// bound applies to every multi-level merge of the runtime, the grouped
+/// aggregates' merges of their spills included.
+pub(crate) const SPILL_MERGE_FAN_IN: usize = 2;
 
 /// What [`session_runtime`] builds for one session.
 pub(crate) struct SessionRuntime {
@@ -2138,6 +2160,9 @@ mod spill_pool_regression_tests;
 
 #[cfg(test)]
 mod spill_schema_tests;
+
+#[cfg(test)]
+mod sort_merge_pool_tests;
 
 #[cfg(test)]
 mod spill_outcome_tests;
