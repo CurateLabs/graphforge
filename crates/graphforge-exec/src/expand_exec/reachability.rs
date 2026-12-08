@@ -106,7 +106,7 @@ pub(super) async fn reach_bfs(
             .bound_dst_col_idx
             .map(|index| u64_column(&input, index))
             .transpose()?;
-        output.max_rows = output_batch_rows(&input);
+        output.max_rows = output_batch_rows(&input, cfg.input_reference.as_ref());
 
         let mut row = 0;
         while row < input.num_rows() {

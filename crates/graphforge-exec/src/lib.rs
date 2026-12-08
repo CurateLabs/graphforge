@@ -534,6 +534,7 @@ mod row_exec;
 pub use row_exec::{AnchoredExpansionExec, CorrelatedSeedExec, OptionalMatchExec, UnwindExec};
 mod expand_statistics;
 mod join_memory;
+mod late_attach;
 mod query_pool;
 mod session;
 mod sort_runs;

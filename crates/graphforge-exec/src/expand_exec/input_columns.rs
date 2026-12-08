@@ -5,6 +5,9 @@
 //! emitted as nulls instead.
 
 use super::ExpandConfig;
+use super::VarLenExpandExec;
+use super::partitioned_properties;
+use crate::late_attach::{ReferenceSink, WideValueStore, reference_field};
 use arrow::array::ArrayRef;
 use arrow::array::RecordBatch;
 use arrow::array::UInt32Array;
@@ -34,9 +37,66 @@ pub(super) fn copy_mask(
     mask.iter().any(|copied| !copied).then(|| Arc::from(mask))
 }
 
+impl VarLenExpandExec {
+    /// The same expansion emitting input column `column` as references into
+    /// `store` (see [`crate::late_attach`]), or `None` when it cannot: the
+    /// column is the traversal's seed or bound destination, is not copied into
+    /// the emitted rows, or another column already travels by reference.
+    pub(crate) fn with_input_reference(
+        &self,
+        column: usize,
+        store: &Arc<WideValueStore>,
+    ) -> Option<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
+        let input_width = self.input.schema().fields().len();
+        let copied = self
+            .copy_input
+            .as_ref()
+            .is_none_or(|copied| copied.get(column) == Some(&true));
+        if self.input_reference.is_some()
+            || column >= input_width
+            || column == self.src_col_idx
+            || self.bound_dst_col_idx == Some(column)
+            || !copied
+        {
+            return None;
+        }
+        let mut fields = self.schema.fields().to_vec();
+        fields[column] = Arc::new(reference_field(&fields[column]));
+        let schema = Arc::new(arrow::datatypes::Schema::new_with_metadata(
+            fields,
+            self.schema.metadata().clone(),
+        ));
+        let props = partitioned_properties(&schema, &self.input);
+        Some(Arc::new(Self {
+            input: Arc::clone(&self.input),
+            rel_type_name: self.rel_type_name.clone(),
+            direction: self.direction,
+            min_hops: self.min_hops,
+            max_hops: self.max_hops,
+            dir: self.dir.clone(),
+            mode: self.mode,
+            src_col_idx: self.src_col_idx,
+            bound_dst_col_idx: self.bound_dst_col_idx,
+            reverse_edge_list: self.reverse_edge_list,
+            expansion: self.expansion,
+            edge_var: self.edge_var,
+            edge_list_demanded: self.edge_list_demanded,
+            copy_input: self.copy_input.clone(),
+            input_reference: Some((column, Arc::clone(store))),
+            schema,
+            props,
+            provider: Arc::clone(&self.provider),
+            capture_epoch: self.capture_epoch,
+            edge_filter: self.edge_filter.clone(),
+            metrics: self.metrics.clone(),
+        }))
+    }
+}
+
 /// Append the input columns of the rows `src_take` selects, one value per
 /// emitted row. A column the mask skips is appended as nulls instead of being
-/// copied once per path.
+/// copied once per path, and the column that travels by reference is appended
+/// as references to the input rows (see [`crate::late_attach`]).
 pub(super) fn push_input_columns(
     cfg: &ExpandConfig,
     input: &RecordBatch,
@@ -44,6 +104,14 @@ pub(super) fn push_input_columns(
     columns: &mut Vec<ArrayRef>,
 ) -> Result<(), GfError> {
     for (index, column) in input.columns().iter().enumerate() {
+        if let Some(sink) = cfg
+            .input_reference
+            .as_ref()
+            .filter(|sink| sink.column == index)
+        {
+            columns.push(sink.emit(column, src_take.values())?);
+            continue;
+        }
         let skipped = cfg
             .copy_input
             .as_ref()
@@ -99,4 +167,37 @@ pub(super) fn unused_expand_column(field: &Field, rows: usize) -> Result<ArrayRe
         }
     };
     Ok(column)
+}
+
+/// Rows of an output batch that copies one row of `input` per emitted row. Every
+/// emitted row copies one input row, so the rows per batch follow the input's
+/// average row width. Width is the bytes the rows occupy, not the capacity of the
+/// buffers they were sliced from: one row cut from an 8,192-row scan batch
+/// reports the whole batch's buffers and would cap every output batch at a
+/// handful of rows.
+///
+/// A column carried by reference costs one `u64` per row, not its values.
+pub(super) fn output_batch_rows(
+    input: &RecordBatch,
+    input_reference: Option<&ReferenceSink>,
+) -> usize {
+    let input_slice_bytes = input
+        .columns()
+        .iter()
+        .enumerate()
+        .map(|(index, column)| {
+            if input_reference.is_some_and(|sink| sink.column == index) {
+                return input.num_rows() * std::mem::size_of::<u64>();
+            }
+            column
+                .to_data()
+                .get_slice_memory_size()
+                .unwrap_or_else(|_| column.get_array_memory_size())
+        })
+        .sum::<usize>();
+    let row_bytes = input_slice_bytes
+        .checked_div(input.num_rows())
+        .unwrap_or(0)
+        .max(1);
+    (super::EXPAND_BATCH_INPUT_BYTES / row_bytes).clamp(1, super::EXPAND_BATCH_MAX_ROWS)
 }
