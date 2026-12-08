@@ -11,7 +11,7 @@
 //! when it ends (`graphforge_api`'s `heap_release`).
 //!
 //! The query is a grouped `count(DISTINCT ...)` over an unwound range, hash
-//! repartitioned over four partitions, its size varied by execution as a
+//! repartitioned over two partitions (a policy every host admits), its size varied by execution as a
 //! variant's bindings vary: each execution allocates and frees hundreds of
 //! MiB of group and distinct-value tables on several runtime threads, so in
 //! several arenas.
@@ -48,7 +48,7 @@ const QUERY: &str = "UNWIND range(1, $rows) AS x \
      RETURN sum(c) AS n";
 /// Free memory an execution may leave resident: pages the allocator can return
 /// only once tasks the runtime drops after the call has returned free them.
-/// Without the release, the first execution leaves about 20 MiB here and each
+/// Without the release, the first execution leaves 5 to 20 MiB here and each
 /// later one 50 to 100 MiB.
 const LEFT_RESIDENT_SLACK_BYTES: u64 = 16 * 1024 * 1024;
 
@@ -104,10 +104,10 @@ fn child() {
         GraphForgeOptions {
             resource: ExecutionResourcePolicy {
                 mode: ResourcePolicyMode::Explicit,
-                tokio_worker_threads: Some(4),
-                target_partitions: Some(4),
+                tokio_worker_threads: Some(2),
+                target_partitions: Some(2),
                 io_concurrency: Some(2),
-                compute_threads: Some(4),
+                compute_threads: Some(2),
                 memory_budget_bytes: Some(1024 * 1024 * 1024),
                 ..ExecutionResourcePolicy::default()
             },

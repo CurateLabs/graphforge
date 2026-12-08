@@ -1192,6 +1192,9 @@ struct WorkspacePinnedStream {
     _workspace: GraphWorkspace,
     /// Declared last so it drops after the stream: the query's transient state
     /// is freed when the consumer drops the stream, not when admission ends.
+    /// A stream dropped before its end cancels the tasks it spawned without
+    /// waiting for them, and what they free afterwards is returned when the
+    /// next heavy operation ends, so it does not accumulate.
     _heap_release: crate::heap_release::HeapRelease,
 }
 
