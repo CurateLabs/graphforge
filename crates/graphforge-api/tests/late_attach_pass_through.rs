@@ -173,14 +173,17 @@ fn a_list_read_after_its_filter_is_copied_into_every_path() {
                 .collect::<Vec<_>>(),
         ),
         (
-            // Read again by a later clause's `WHERE`.
+            // Read again by a later clause's projection. (A later `WHERE` on
+            // `s` alone would be pushed below the expansion, leaving the first
+            // filter the list's last reader.)
             expansion(
                 "WITH s, d, even WHERE d.id IN even \
-                 WITH s, d, even WHERE s.id IN even RETURN s.id AS s, d.id AS d",
+                 WITH s, d, [x IN even WHERE x <= s.id] AS low \
+                 RETURN s.id AS s, d.id AS d, size(low) AS n",
             ),
             paths()
-                .filter(|(s, h)| s % 2 == 0 && walk(*s, *h) % 2 == 0)
-                .map(|(s, h)| format!("{s},{}", walk(s, h)))
+                .filter(|(s, h)| walk(*s, *h) % 2 == 0)
+                .map(|(s, h)| format!("{s},{},{}", walk(s, h), s / 2))
                 .collect(),
         ),
     ];
