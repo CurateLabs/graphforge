@@ -160,10 +160,16 @@ fn a_spilling_sort_writes_compressed_spill_files_and_returns_the_large_budget_ro
             sort.spilled_rows >= u64::try_from(SORT_NODES).unwrap(),
             "{sort:?}"
         );
+        // A merge pass reads at most two spill files and writes its output back
+        // to disk, so a row is spilled again by every intermediate pass it goes
+        // through. Each spilled row carries the payload of an average row.
+        let spilled_payload_bytes = u128::try_from(payload_bytes).unwrap()
+            * u128::from(sort.spilled_rows)
+            / u128::try_from(SORT_NODES).unwrap();
         assert!(
-            4 * sort.spilled_bytes < u64::try_from(payload_bytes).unwrap(),
-            "the spill files hold under a quarter of the {payload_bytes} payload bytes they \
-             spill: {sort:?}"
+            4 * u128::from(sort.spilled_bytes) < spilled_payload_bytes,
+            "the spill files hold under a quarter of the {spilled_payload_bytes} payload bytes \
+             they spill: {sort:?}"
         );
     }
 }
