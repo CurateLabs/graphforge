@@ -422,6 +422,7 @@ pub(crate) fn replay_parquet_reader_reservation(
         max_buffered_bytes: max_memory_bytes as u64,
         ..PropertyOverlayLimits::default()
     };
+    let scratch = replay_scratch(limits.max_buffered_bytes);
     let admission = parquet_resource_admission(
         metadata,
         limits,
@@ -431,7 +432,7 @@ pub(crate) fn replay_parquet_reader_reservation(
         batch_rows,
         true,
         replay_decoder_limit,
-        None,
+        Some(&scratch),
     )?;
     let bytes = usize::try_from(admission.with_codec)
         .map_err(|_| replay_decoder_limit("replay decoder reservation overflows"))?;
@@ -841,12 +842,29 @@ pub(super) fn parquet_resource_admission(
 
 /// Admits transient memory an admission audit uses and releases it on drop.
 ///
-/// Query readers pass their pool. `None` is for callers without one: replay
-/// funds the audit from its own decoder envelope (the window is at most twice
-/// the per-page bound, half the replay budget, and is released before any
-/// decoder state exists), and validation reads no dictionary.
+/// Query readers pass their pool and replay passes [`replay_scratch`]. Only a
+/// caller that reads no dictionary (`include_codec == false`) passes `None`.
 pub(super) type ScratchAdmission<'a> =
     Option<&'a dyn Fn(usize) -> Result<Box<dyn std::any::Any>, GfError>>;
+
+/// Replay has no shared pool: its dictionary audit must fit what remains of
+/// the replay byte budget beside the buffers it already holds.
+pub(super) fn replay_scratch(
+    available: u64,
+) -> impl Fn(usize) -> Result<Box<dyn std::any::Any>, GfError> {
+    move |bytes| {
+        if u64::try_from(bytes).unwrap_or(u64::MAX) > available {
+            return Err(replay_decoder_limit(
+                "replay dictionary audit exceeds memory budget",
+            ));
+        }
+        Ok(Box::new(()))
+    }
+}
+
+/// The read buffer the dictionary audit consumes its body through, so read
+/// calls grow with page bytes rather than with the page's entry count.
+const DICTIONARY_AUDIT_BUFFER_BYTES: usize = 64 * 1024;
 
 /// One authenticated BYTE_ARRAY dictionary page whose values admission measures.
 struct DictionaryPage {
@@ -864,9 +882,10 @@ struct DictionaryPage {
 /// A dictionary-encoded byte value copies one dictionary entry, so this is
 /// what each decoded value can cost. The page's uncompressed size is a sound
 /// but loose bound on it: a repeated column multiplies it by every value of
-/// the chunk. The audit streams the body through a fixed stack buffer. A ZSTD
+/// the chunk. The audit streams the body through a fixed read buffer. A ZSTD
 /// body decodes in a window no larger than the power of two covering the
-/// page's declared size, admitted through `scratch` for the length of the scan.
+/// page's declared size. Both are admitted through `scratch` for the length
+/// of the scan.
 ///
 /// A body that ends before its declared entries, or an entry that runs past
 /// the declared page size, is corrupt: the decoder reads the same entries.
@@ -885,8 +904,19 @@ fn longest_dictionary_value(
             .map_err(|_| corrupt("property dictionary page size overflows"))?,
         counts: counts.clone(),
     };
+    let admit = |bytes: usize| {
+        scratch
+            .map(|admit| admit(bytes.saturating_add(DICTIONARY_AUDIT_BUFFER_BYTES)))
+            .transpose()
+    };
     let longest = match page.compression {
-        parquet::basic::Compression::UNCOMPRESSED => longest_plain_value(body, page)?,
+        parquet::basic::Compression::UNCOMPRESSED => {
+            let _scratch = admit(0)?;
+            longest_plain_value(
+                BufReader::with_capacity(DICTIONARY_AUDIT_BUFFER_BYTES, body),
+                page,
+            )?
+        }
         parquet::basic::Compression::ZSTD(_) => {
             // A single-segment frame, as Parquet writes each page, needs a
             // window of exactly its content: the page's declared size.
@@ -900,22 +930,21 @@ fn longest_dictionary_value(
                 .checked_shl(window_log)
                 .ok_or_else(|| corrupt("property dictionary window overflows"))?;
             // The window, zstd's input and block buffers, and its context.
-            let _scratch = scratch
-                .map(|admit| {
-                    admit(
-                        window
-                            .saturating_add(4 * 128 * 1024)
-                            .saturating_add(crate::permanent_parquet::ZSTD_DECODER_WORKSPACE),
-                    )
-                })
-                .transpose()?;
+            let _scratch = admit(
+                window
+                    .saturating_add(4 * 128 * 1024)
+                    .saturating_add(crate::permanent_parquet::ZSTD_DECODER_WORKSPACE),
+            )?;
             let Ok(mut decoder) = zstd::stream::read::Decoder::new(body) else {
                 return Ok(page.uncompressed);
             };
             if decoder.window_log_max(window_log).is_err() {
                 return Ok(page.uncompressed);
             }
-            longest_plain_value(decoder.single_frame(), page)?
+            longest_plain_value(
+                BufReader::with_capacity(DICTIONARY_AUDIT_BUFFER_BYTES, decoder.single_frame()),
+                page,
+            )?
         }
         _ => None,
     };

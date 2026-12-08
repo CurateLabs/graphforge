@@ -979,12 +979,8 @@ fn repeated_dictionary_bytes_admit_longest_entry_per_value() {
             Some(&scratch),
         )
         .unwrap();
-        // A ZSTD dictionary is decoded under admitted scratch; an
-        // uncompressed one streams from the file with no allocation.
-        assert_eq!(
-            scratch_calls.get(),
-            usize::from(compression != Compression::UNCOMPRESSED)
-        );
+        // The dictionary page is read once, under admitted scratch.
+        assert_eq!(scratch_calls.get(), 1);
         let values = u64::try_from(ROWS * PER_ROW).unwrap();
         let uncompressed = u64::try_from(column.uncompressed_size()).unwrap();
         let longest = if shared_long {
@@ -1013,6 +1009,58 @@ fn repeated_dictionary_bytes_admit_longest_entry_per_value() {
             batch
         );
     }
+}
+
+/// Replay has no pool: its dictionary audit is charged against the replay
+/// byte budget and refused, before decoding, when it does not fit.
+#[test]
+fn replay_dictionary_audit_is_charged_to_the_replay_budget() {
+    use arrow::array::{ListBuilder, StringBuilder};
+    use parquet::basic::{Compression, ZstdLevel};
+
+    let mut lists = ListBuilder::new(StringBuilder::new());
+    for row in 0..200 {
+        lists
+            .values()
+            .append_value(format!("person{row}@example.org"));
+        lists.append(true);
+    }
+    let values: ArrayRef = Arc::new(lists.finish());
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "email",
+        values.data_type().clone(),
+        false,
+    )]));
+    let batch = RecordBatch::try_new(Arc::clone(&schema), vec![values]).unwrap();
+    let file = tempfile::tempfile().unwrap();
+    let properties = crate::permanent_parquet::writer_properties()
+        .set_compression(Compression::ZSTD(ZstdLevel::try_new(1).unwrap()))
+        .set_dictionary_enabled(true)
+        .build();
+    let mut writer =
+        ArrowWriter::try_new(file.try_clone().unwrap(), schema, Some(properties)).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    let builder = ParquetRecordBatchReaderBuilder::try_new(file.try_clone().unwrap()).unwrap();
+    assert!(
+        builder
+            .metadata()
+            .row_group(0)
+            .column(0)
+            .dictionary_page_offset()
+            .is_some()
+    );
+    // The page fits the per-page bound, but the decoder window, zstd buffers
+    // and context of its audit do not fit what the budget leaves.
+    let error =
+        replay_parquet_reader_reservation(builder.metadata(), &file, 512 * 1024, 2).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("replay dictionary audit exceeds memory budget"),
+        "{error}"
+    );
+    replay_parquet_reader_reservation(builder.metadata(), &file, 8 * 1024 * 1024, 2).unwrap();
 }
 
 /// A dictionary page whose declared values run past its body is corrupt

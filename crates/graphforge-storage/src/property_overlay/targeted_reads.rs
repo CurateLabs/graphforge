@@ -564,6 +564,9 @@ fn read_property_targets_admitted(
         )?;
         let targeted_batch_rows = admitted_batch_rows(limits);
         let page_reservation_bytes = if replay_budget.is_some() {
+            let scratch = super::parquet_budget::replay_scratch(
+                limits.max_buffered_bytes.saturating_sub(source_reservation),
+            );
             let admission = parquet_resource_admission(
                 builder.metadata(),
                 limits,
@@ -573,7 +576,7 @@ fn read_property_targets_admitted(
                 targeted_batch_rows,
                 true,
                 replay_decoder_limit,
-                None,
+                Some(&scratch),
             )?;
             // Outer authority builder, validation builder, and active reader
             // may coexist; account metadata independently from page buffers.
