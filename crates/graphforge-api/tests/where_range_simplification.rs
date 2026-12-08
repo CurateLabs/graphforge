@@ -469,6 +469,29 @@ fn a_conjunction_with_a_possibly_failing_operand_keeps_the_cypher_and() {
     );
 }
 
+/// A row whose arithmetic fails still fails the query: a total, contradictory
+/// or always-true sibling must not let a native `AND`/`OR` drop the failing
+/// operand. `k = 4` divides by zero.
+#[test]
+fn a_failing_operand_still_fails_the_query() {
+    for predicate in [
+        "i.k = 0 OR (i.n > 5 AND i.n < 2 AND i.n / (i.k - 4) > 0)",
+        "i.k = 0 OR (i.n > 0 OR i.n / (i.k - 4) > 0)",
+    ] {
+        for graph in &graphs() {
+            let error = match try_rows(&graph.graph, &keys_query(predicate)) {
+                Ok(rows) => panic!("{}: {predicate} must fail, got {rows:?}", graph.name),
+                Err(error) => error,
+            };
+            assert!(
+                error.contains("Divide by zero"),
+                "{}: {predicate}: {error}",
+                graph.name
+            );
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Answers
 // ---------------------------------------------------------------------------
