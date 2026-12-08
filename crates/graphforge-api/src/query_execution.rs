@@ -724,6 +724,7 @@ impl GraphForge {
                 self.ontology.as_ref(),
             )),
             _workspace: workspace,
+            _heap_release: crate::heap_release::HeapRelease,
         })
     }
 
@@ -1189,6 +1190,9 @@ fn validate_call_params(
 struct WorkspacePinnedStream {
     stream: SendableRecordBatchStream,
     _workspace: GraphWorkspace,
+    /// Declared last so it drops after the stream: the query's transient state
+    /// is freed when the consumer drops the stream, not when admission ends.
+    _heap_release: crate::heap_release::HeapRelease,
 }
 
 impl futures::Stream for WorkspacePinnedStream {

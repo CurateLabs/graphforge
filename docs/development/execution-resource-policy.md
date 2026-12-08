@@ -143,6 +143,17 @@ the facade pressure, refusal and subprocess RSS checks with the Rust gate
 narrowed to `graphforge-api` tests `read_cache_budget` and `read_cache_rss`.
 Record observed RSS and workload results on the issue or PR, not in this page.
 
+Allocator retention is bounded between executions (#2389). glibc keeps memory
+freed into its per-thread arenas resident, so without a release each query of a
+session leaves what it freed resident and the next one adds to it. A heavy
+operation (a query, an analyst verb, a public stream when it is dropped)
+therefore returns every whole free heap page to the operating system when it
+ends (`malloc_trim` on glibc targets; other allocators need no call). What
+stays resident between executions is the live caches above, the free top of
+each arena's heap, and partial pages. The cost is proportional to the memory
+returned. The `graphforge-api` test `repeated_query_retained_memory` checks
+that an execution leaves no returnable free memory resident.
+
 ## Query spill (#1595)
 
 `SpillPolicy` decides where a query whose sort or aggregation exceeds

@@ -125,7 +125,9 @@ impl GraphForge {
         Ok(slot.as_ref().map(|scratch| scratch.path().to_path_buf()))
     }
 
-    pub(super) fn admit_heavy_query(&self) -> Result<tokio::sync::SemaphorePermit<'_>, GfError> {
+    pub(super) fn admit_heavy_query(
+        &self,
+    ) -> Result<resource_policy::HeavyQueryPermit<'_>, GfError> {
         self.graph_visibility.health.check()?;
         self.heavy_query_admission.try_acquire()
     }

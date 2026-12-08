@@ -564,6 +564,16 @@ impl NormalizedResourcePolicy {
     }
 }
 
+/// One admitted heavy operation, held for the whole operation. Dropping it
+/// frees its slot, then returns the heap's free pages to the operating system
+/// ([`crate::heap_release`]), so the memory the operation freed is not kept
+/// resident for the next one.
+#[derive(Debug)]
+pub(crate) struct HeavyQueryPermit<'a> {
+    _slot: tokio::sync::SemaphorePermit<'a>,
+    _heap_release: crate::heap_release::HeapRelease,
+}
+
 /// Instance-owned heavy-query admission gate.
 pub(crate) struct HeavyQueryAdmission {
     slots: Arc<tokio::sync::Semaphore>,
@@ -580,9 +590,13 @@ impl HeavyQueryAdmission {
         self.slots.available_permits()
     }
 
-    pub(crate) fn try_acquire(&self) -> Result<tokio::sync::SemaphorePermit<'_>, GfError> {
+    pub(crate) fn try_acquire(&self) -> Result<HeavyQueryPermit<'_>, GfError> {
         self.slots
             .try_acquire()
+            .map(|slot| HeavyQueryPermit {
+                _slot: slot,
+                _heap_release: crate::heap_release::HeapRelease,
+            })
             .map_err(|_| resource_limit("heavy query admission limit exceeded"))
     }
 
