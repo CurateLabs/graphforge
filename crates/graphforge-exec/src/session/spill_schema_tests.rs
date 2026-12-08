@@ -187,7 +187,7 @@ async fn a_nested_frame_with_invalid_descriptors_is_refused_before_decode() -> R
             dir.path().to_path_buf(),
         ]),
     );
-    let validated = crate::validated_spill::validated_disk_manager(files)?;
+    let validated = crate::validated_spill::validated_disk_manager(files, Arc::default())?;
     // DFS node order: UUID, UInt64, UInt32, List, UInt32 child, Struct,
     // Int64, timestamp, UTF8. Buffer order follows those same decoder branches.
     // List offsets are descriptor7, child data9, timestamp data14.

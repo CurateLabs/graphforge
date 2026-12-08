@@ -494,16 +494,10 @@ impl Default for SessionResourceConfig {
 /// directory under its cap; disabled means no disk manager at all, not
 /// DataFusion's default of the OS temporary directory, which is unbounded and
 /// RAM-backed on some hosts. Spill files are validated as they are read back
-/// ([`crate::validated_spill`]).
+/// ([`crate::validated_spill`]) and counted until they are deleted.
 pub(crate) fn session_runtime(
     resources: &SessionResourceConfig,
-) -> Result<
-    (
-        Arc<datafusion::execution::runtime_env::RuntimeEnv>,
-        Arc<std::sync::atomic::AtomicUsize>,
-    ),
-    GfError,
-> {
+) -> Result<SessionRuntime, GfError> {
     let memory_budget = usize::try_from(resources.memory_budget_bytes).unwrap_or(usize::MAX);
     // DataFusion's greedy pool, reporting its top consumers on exhaustion as
     // `with_memory_limit` does, and a spilling aggregate keeping the memory it
@@ -517,6 +511,7 @@ pub(crate) fn session_runtime(
     );
     let mut runtime_builder = datafusion::execution::runtime_env::RuntimeEnvBuilder::new()
         .with_memory_pool(Arc::new(pool));
+    let spill_files = Arc::new(crate::validated_spill::LiveSpillFiles::default());
     if let (true, Some(dir)) = (resources.spill_enabled, &resources.spill_directory) {
         std::fs::create_dir_all(dir)
             .map_err(|error| GfError::Storage(format!("query spill directory: {error}")))?;
@@ -531,8 +526,9 @@ pub(crate) fn session_runtime(
         }
         // DataFusion decodes spill files without Arrow validation, so every
         // frame is validated before it reaches that decoder (#2354).
-        let validated = crate::validated_spill::validated_disk_manager(files)
-            .map_err(|error| GfError::Storage(format!("query spill directory: {error}")))?;
+        let validated =
+            crate::validated_spill::validated_disk_manager(files, Arc::clone(&spill_files))
+                .map_err(|error| GfError::Storage(format!("query spill directory: {error}")))?;
         runtime_builder = runtime_builder.with_disk_manager_builder(validated);
     } else {
         runtime_builder = runtime_builder.with_disk_manager_builder(
@@ -546,7 +542,20 @@ pub(crate) fn session_runtime(
         .build()
         .map(Arc::new)
         .map_err(|error| GfError::Storage(format!("query runtime: {error}")))?;
-    Ok((runtime, memory_peak))
+    Ok(SessionRuntime {
+        runtime,
+        memory_peak,
+        spill_files,
+    })
+}
+
+/// What [`session_runtime`] builds for one session.
+pub(crate) struct SessionRuntime {
+    pub(crate) runtime: Arc<datafusion::execution::runtime_env::RuntimeEnv>,
+    /// The high-water mark of the pool the runtime owns.
+    pub(crate) memory_peak: Arc<std::sync::atomic::AtomicUsize>,
+    /// The runtime's spill files that are still on disk.
+    pub(crate) spill_files: Arc<crate::validated_spill::LiveSpillFiles>,
 }
 
 fn size_sort_merge_reservation(
@@ -661,6 +670,9 @@ pub struct ExecutionSession {
     /// Cumulative session-pool high-water mark reported in [`ExecutionStats`].
     /// Repeated and concurrent reads share this gauge without resetting it.
     memory_peak: Arc<std::sync::atomic::AtomicUsize>,
+    /// The session's spill files that are still on disk; a read waits for
+    /// them to be deleted before it returns.
+    spill_files: Arc<crate::validated_spill::LiveSpillFiles>,
     /// Differential-test strategy, absent from ordinary builds.
     #[cfg(feature = "differential-testing")]
     relational_fixed_hop_reference: bool,
@@ -970,11 +982,11 @@ impl ExecutionSession {
 
         let memory_budget = usize::try_from(resources.memory_budget_bytes).unwrap_or(usize::MAX);
         size_sort_merge_reservation(&mut config, memory_budget, resources.target_partitions);
-        let (runtime_env, memory_peak) = session_runtime(resources)?;
+        let runtime = session_runtime(resources)?;
         let state = SessionStateBuilder::new()
             .with_default_features()
             .with_config(config)
-            .with_runtime_env(runtime_env)
+            .with_runtime_env(runtime.runtime)
             // DataFusion's rules plus the guard that plans a hash join whose
             // build side cannot fit the pool as a spillable sort-merge join
             // (#1985).
@@ -1028,7 +1040,8 @@ impl ExecutionSession {
             adjacency_provider,
             owned_adjacency,
             memory_budget_bytes: resources.memory_budget_bytes,
-            memory_peak,
+            memory_peak: runtime.memory_peak,
+            spill_files: runtime.spill_files,
             #[cfg(feature = "differential-testing")]
             relational_fixed_hop_reference: false,
         })
@@ -1592,6 +1605,11 @@ impl ExecutionSession {
     /// [`GraphForgeQueryPlanner`], and collects the resulting batches.
     /// `CREATE` plans should use [`execute_create`](Self::execute_create).
     ///
+    /// It returns once the session's spill files are deleted, so a query that
+    /// a `LIMIT` ends early leaves none behind. A stream that
+    /// [`execute_plan_stream`](Self::execute_plan_stream) returned from the same
+    /// session keeps its spill files until it is dropped, and this waits for it.
+    ///
     /// # Errors
     /// Returns [`GfError`] if lowering, parameter binding, physical planning, or
     /// execution fails.
@@ -1623,6 +1641,11 @@ impl ExecutionSession {
             returned_batch_bytes,
             task_ctx.session_config().batch_size(),
         );
+        // A LIMIT can end the query while aborted exchange tasks still hold
+        // spill files; the runtime drops them after `collect` returns. The
+        // plan holds spilled join build sides too. Return once they are gone.
+        drop(physical);
+        self.spill_files.released().await;
         let mut batches = collected.map_err(GfError::from_execution_error)?;
 
         // DataFusion's collect may return zero batches for an empty stream.
