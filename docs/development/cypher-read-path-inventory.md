@@ -8,12 +8,15 @@
 
 ## 1. Baseline
 
+These are the historical pins at the baseline revision; `main` has since moved to
+DataFusion 56.0.0 and Arrow/Parquet 60.2.0 (#2362).
+
 | Crate | Workspace pin | Locked version |
 | --- | --- | --- |
 | `datafusion` / `datafusion-datasource` | `54` | `54.1.0` |
 | `arrow` / `arrow-data` / `parquet` | `58` | `58.4.0` |
 
-Upstream reference: [DataFusion 54.1.0](https://docs.rs/datafusion/54.1.0/datafusion/). It covers `ExecutionPlan`, `PhysicalOptimizerRule`, `ExtensionPlanner`, `MemoryConsumer`, `HashJoinExec`, `SortExec` top-K and `RecursiveQueryExec`.
+Upstream reference for the historical baseline: [DataFusion 54.1.0](https://docs.rs/datafusion/54.1.0/datafusion/). It covers `ExecutionPlan`, `PhysicalOptimizerRule`, `ExtensionPlanner`, `MemoryConsumer`, `HashJoinExec`, `SortExec` top-K and `RecursiveQueryExec`.
 
 ## 2. How a Cypher read executes today
 
@@ -41,7 +44,7 @@ Scope: `graphforge-exec` has 93,018 source lines at the baseline. 69,329 of them
 | One hop, project-backed | `ExpandNode` (`crates/graphforge-plan/src/lib.rs:467`), lowered at `crates/graphforge-rel/src/lowerer/traversal.rs:486`, planned by `plan_expand_extension` (`session.rs:131`) into `ExpandExec` (`crates/graphforge-exec/src/expand_exec.rs:1314`). Chosen whenever a provider target exists, the relationship is not already bound, and its type is known (`traversal.rs:432`–`:441`). | Inner `HashJoinExec` from node to edge to node. This is already implemented as the relational lowering (`traversal.rs:633`, `:665`). It is used whenever the provider path declines (no target, a bound relationship, or an unknown type), and when a `differential-testing` build sets `relational_reference` (`traversal.rs:220`, `:255`). | Uses CSR adjacency (`AdjacencyProvider`, a `SessionConfig` extension at `session.rs:122`) instead of joining the whole edge table. Resumable within a high-degree row. `with_fetch` and demand cancellation. Generation-pinned ordinal-to-UUID identity. Narrows output to the demanded columns. | No |
 | One hop, undirected | Provider path: `ExpandExec` reads the merged adjacency view and removes duplicates within each source row by edge id (`expand_exec.rs:1636`–`:1637`). Join path: stock union of Out and In legs, with self-loops filtered from the In leg instead of a `Distinct` (`traversal.rs:298`–`:401`, filter at `:353`). Both paths emit a self-loop once. | Union of two hash joins, which is the current join path | Same as one hop | No |
 | Fixed multi-hop | One `ExpandExec` per hop, chained | Chained hash joins | Same as one hop | No |
-| Variable-length | `VarLenExpandNode` (`lib.rs:251`, lowered at `traversal.rs:110`) planned into `VarLenExpandExec` (`expand_exec.rs:167`). Collects its whole input (`expand_exec.rs:230`) and then runs BFS. Optionally wrapped by pass-through `OntologyInferExec` (`expand_exec.rs:291`). | `RecursiveQueryExec` (recursive CTE) | Relationship isomorphism (no repeated edge per path), edge-list output, `*min..max` bounds. DataFusion 54's recursive CTE applies neither per-path uniqueness nor list output (inferred from its documented semantics; not tested here). | No |
+| Variable-length | `VarLenExpandNode` (`lib.rs:251`, lowered at `traversal.rs:110`) planned into `VarLenExpandExec` (`expand_exec.rs:167`). Collects its whole input (`expand_exec.rs:230`) and then runs BFS. Optionally wrapped by pass-through `OntologyInferExec` (`expand_exec.rs:291`). | `RecursiveQueryExec` (recursive CTE) | Relationship isomorphism (no repeated edge per path), edge-list output, `*min..max` bounds. DataFusion 54's recursive CTE (historical baseline pin) applies neither per-path uniqueness nor list output (inferred from its documented semantics; not tested here). | No |
 | OPTIONAL MATCH | `OptionalMatchNode` (`lib.rs:635`, lowered at `crates/graphforge-rel/src/lowerer/nested_queries.rs:465`) planned into `OptionalMatchExec` (`crates/graphforge-exec/src/row_exec.rs:98`). Collects both sides (`row_exec.rs:155`–`:156`). | Left `HashJoinExec` plus projection | Cypher null-shaping keyed on shared variables. It is not known whether a stock left join matches it on every TCK scenario; untested. | No |
 | EXISTS, pattern comprehension | Stock left semi, left anti and left joins (EXISTS at `nested_queries.rs:46`, `:100`; pattern comprehension at `:180`) | — (already stock) | — | Stock |
 | UNWIND | `UnwindNode` (`lib.rs:1617`, lowered at `lowerer.rs:821` and `nested_queries.rs:354`) planned into `UnwindExec` (`row_exec.rs:370`). Collects its input (`row_exec.rs:426`). | `UnnestExec` | Cypher list semantics over heterogeneous list values; untested against stock `unnest` | No |
@@ -179,3 +182,4 @@ In addition to #1505 §5.6, #1688 reports for each candidate:
 - 2026-09-30: recorded (#1687).
 - 2026-10-01: the experiment, its driver and summarizer were retired by #1696 after [ADR 0050](../adr/0050-read-path-fast-path-selection.md). They remain in git history at `646c032cd`. The §6.5 paired timing runs were stopped by maintainer decision before any were accepted.
 - 2026-10-01 (#1688, before any timed run): added §6.5a. It records how plan paths are verified without `gf explain`, the result digests, the project-state check, and that one refusal ends a series. None of these replaces an earlier rule.
+- 2026-12-08 (#2370): labelled the §1 pins as the historical baseline after #2362 moved `main` to DataFusion 56.0.0 and Arrow/Parquet 60.2.0. The protocol is unchanged.

@@ -12,7 +12,8 @@ The fixture is `crates/graphforge-api/tests/permanent_storage_budgets.rs`.
 The integrated runtime source is `83a153f164faa2f7dc276e593719ec71e7e0bc9e`,
 based on merged lifecycle main `0539c8eed0be6c5de9b5a7ef83b265e5f3dc0f79`.
 All five tests passed on OVHC-AGENCY, Linux 7.0.0-30, process-root ext4.
-Rust is 1.96.0 (`ac68faa20`), Arrow/Parquet 58.4.0.
+The measurement used that source's historical pins, Rust 1.96.0 (`ac68faa20`)
+and Arrow/Parquet 58.4.0; `main` has since moved to Arrow/Parquet 60.2.0 (#2362).
 [Raw aggregate evidence](https://github.com/CurateLabs/graphforge/blob/29a7b34ebe441a85ffb9274164d58aaeeb68dc8a/docs/development/evidence/permanent-storage-1196.json)
 records each numerator, denominator and semantic fingerprint. The standalone
 serial test binary took 449.10 seconds; `/usr/bin/time -v` measured 268,780 KiB
@@ -384,8 +385,10 @@ There are fourteen storage constructor sites and two API constructor sites.
 `permanent_parquet::writer_properties` selects Zstd level 1, Parquet V1,
 page statistics and offset indexes, 1 MiB page/dictionary targets, 20,000 page
 rows, 1,024-value write batches and 64-byte statistics/index truncation requests.
-These are explicit pinned Parquet 58 defaults, with the codec changed where
-necessary. Statistics truncation is a request: an unincrementable maximum can
+These are Parquet's own writer defaults, set explicitly, with the codec changed
+where necessary. The policy was chosen under Parquet 58.4 (historical pin); the
+Parquet 60.2.0 defaults that `main` now pins are the same for every setting
+listed. Statistics truncation is a request: an unincrementable maximum can
 retain its original value. A footer identifies Zstd but does not encode its
 compression level; the shared builder establishes level 1.
 
@@ -468,12 +471,13 @@ row, page, byte and explicit reservation ceilings provide repeatable regressions
 ### Replay resource composition
 
 The old estimate omitted native codecs, physical nested leaves, decoder page
-buffers and retained page indexes. Pinned Parquet 58/Zstd 1.5.7 source inspection
-and safe context-size measurements established separate reservations for schemas,
-writer structures, completed metadata/indexes, active encoded chunks and native
-contexts. Decoder admission inspects authenticated raw page headers before
-allocating the decoder, includes compressed and decompressed buffers, and bounds
-returned values across pages and row-group boundaries. Variable/repeated leaves
+buffers and retained page indexes. Source inspection and safe context-size
+measurements under the historical Parquet 58.4/Zstd 1.5.7 pins (see below for
+60.2/1.6.0) established separate reservations for schemas, writer structures,
+completed metadata/indexes, active encoded chunks and native contexts. Decoder
+admission inspects authenticated raw page headers before allocating the decoder,
+includes compressed and decompressed buffers, and bounds returned values
+across pages and row-group boundaries. Variable/repeated leaves
 conservatively reserve the contributing row groups; this can refuse small reads
 from very large groups. These are allocation-component/logical estimates, not a
 process-RSS or allocator-fragmentation guarantee. The native context envelopes
