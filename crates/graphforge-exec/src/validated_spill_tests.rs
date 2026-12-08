@@ -376,3 +376,124 @@ async fn live_spill_files_are_released_once_every_file_is_deleted() -> Result<()
     live.released().await;
     Ok(())
 }
+
+/// Every query spill file is LZ4-frame compressed (#2372). Spills [`batches`]
+/// that way and returns the file's bytes and the first record batch frame,
+/// with the body offsets of its LZ4-compressed buffers: those whose 8-byte
+/// uncompressed-length prefix is positive.
+fn spill_lz4_frame(
+    dir: &std::path::Path,
+    pool: &Arc<dyn MemoryPool>,
+) -> Result<(
+    SpillManager,
+    Arc<dyn SpillFile>,
+    Vec<u8>,
+    RecordFrame,
+    Vec<usize>,
+)> {
+    let expected = batches()?;
+    let manager = manager(
+        validated_runtime(dir, Arc::clone(pool)),
+        expected[0].schema(),
+    )
+    .with_compression_type(SpillCompression::Lz4Frame);
+    let file = manager
+        .spill_record_batch_and_finish(&expected, "lz4 spill")?
+        .unwrap();
+    let bytes = std::fs::read(file.path().unwrap())?;
+    let frame = first_record_frame(&bytes);
+    let metadata = &bytes[frame.metadata_start..frame.metadata_start + frame.metadata_len];
+    let record = arrow::ipc::root_as_message(metadata)
+        .unwrap()
+        .header_as_record_batch()
+        .unwrap();
+    assert_eq!(
+        record.compression().map(|compression| compression.codec()),
+        Some(arrow::ipc::CompressionType::LZ4_FRAME)
+    );
+    let compressed = frame
+        .buffers
+        .iter()
+        .filter(|(offset, length)| {
+            let at = frame.body_start + offset;
+            *length > 8 && i64::from_le_bytes(bytes[at..at + 8].try_into().unwrap()) > 0
+        })
+        .map(|(offset, _)| *offset)
+        .collect::<Vec<_>>();
+    assert!(
+        !compressed.is_empty(),
+        "the frame holds LZ4-compressed buffers"
+    );
+    Ok((manager, file, bytes, frame, compressed))
+}
+
+#[tokio::test]
+async fn a_damaged_lz4_frame_is_refused_before_decode() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 * 1024 * 1024));
+    let (manager, file, bytes, frame, compressed) = spill_lz4_frame(dir.path(), &pool)?;
+    // After each buffer's length prefix: the LZ4 frame's magic number, then
+    // its frame descriptor (flags, block size and header checksum).
+    for (name, from, to) in [("magic", 8, 12), ("descriptor", 12, 15)] {
+        for offset in &compressed {
+            let mut corrupt = bytes.clone();
+            let at = frame.body_start + offset;
+            for byte in &mut corrupt[at + from..at + to] {
+                *byte ^= 0xa5;
+            }
+            std::fs::write(file.path().unwrap(), &corrupt)?;
+            let error = read_all(&manager, Arc::clone(&file)).await.expect_err(name);
+            assert_corrupt(&error, "Arrow refused a frame");
+            assert_eq!(pool.reserved(), 0, "{name} at {offset}");
+        }
+    }
+    std::fs::write(file.path().unwrap(), &bytes)?;
+    assert_eq!(read_all(&manager, file).await?, batches()?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_forged_lz4_uncompressed_length_is_refused_without_allocating_it() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 * 1024 * 1024));
+    let (manager, file, bytes, frame, compressed) = spill_lz4_frame(dir.path(), &pool)?;
+    for offset in &compressed {
+        let at = frame.body_start + offset;
+        let mut corrupt = bytes.clone();
+        // An `i64::MAX / 2` allocation would abort the process.
+        corrupt[at..at + 8].copy_from_slice(&(i64::MAX / 2).to_le_bytes());
+        std::fs::write(file.path().unwrap(), &corrupt)?;
+        let error = read_all(&manager, Arc::clone(&file))
+            .await
+            .expect_err("huge uncompressed length");
+        assert_corrupt(&error, "Arrow refused a frame");
+        assert_eq!(pool.reserved(), 0, "huge length at {offset}");
+    }
+    std::fs::write(file.path().unwrap(), &bytes)?;
+    assert_eq!(read_all(&manager, file).await?, batches()?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_lz4_spill_file_truncated_mid_frame_is_refused() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 * 1024 * 1024));
+    let (manager, file, bytes, frame, compressed) = spill_lz4_frame(dir.path(), &pool)?;
+    // Inside the first compressed buffer's LZ4 data, and one byte short of
+    // the frame's body.
+    let metadata = &bytes[frame.metadata_start..frame.metadata_start + frame.metadata_len];
+    let body =
+        usize::try_from(arrow::ipc::root_as_message(metadata).unwrap().bodyLength()).unwrap();
+    for end in [
+        frame.body_start + compressed[0] + 20,
+        frame.body_start + body - 1,
+    ] {
+        std::fs::write(file.path().unwrap(), &bytes[..end])?;
+        let error = read_all(&manager, Arc::clone(&file))
+            .await
+            .expect_err("truncated LZ4 frame");
+        assert_corrupt(&error, "ends inside a frame");
+        assert_eq!(pool.reserved(), 0, "truncated at {end}");
+    }
+    Ok(())
+}
