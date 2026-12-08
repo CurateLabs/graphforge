@@ -18,14 +18,14 @@ use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, SpillMetrics};
 use datafusion::physical_plan::spill::SpillManager;
 use futures::StreamExt;
 
-use super::{CorruptSpillFile, FrameValidator, LiveSpillFiles, validated_disk_manager};
+use super::{CorruptSpillFile, FrameValidator, ValidatedSpillDisk, query_spill_scope};
 
 fn validated_runtime(dir: &std::path::Path, pool: Arc<dyn MemoryPool>) -> Arc<RuntimeEnv> {
     let files = DiskManagerBuilder::default()
         .with_mode(DiskManagerMode::Directories(vec![dir.to_path_buf()]));
     RuntimeEnvBuilder::new()
         .with_memory_pool(pool)
-        .with_disk_manager_builder(validated_disk_manager(files, Arc::default()).unwrap())
+        .with_disk_manager_builder(ValidatedSpillDisk::new(files).unwrap().builder(None))
         .build_arc()
         .unwrap()
 }
@@ -335,13 +335,13 @@ async fn the_session_runtime_validates_spill_files_and_keeps_its_cap() -> Result
 }
 
 #[tokio::test]
-async fn live_spill_files_are_released_once_every_file_is_deleted() -> Result<()> {
+async fn a_query_spill_scope_closes_once_every_file_and_the_disk_manager_are_gone() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let live = Arc::new(LiveSpillFiles::default());
     let files = DiskManagerBuilder::default()
         .with_mode(DiskManagerMode::Directories(vec![dir.path().to_path_buf()]));
+    let (scope, release) = query_spill_scope();
     let runtime = RuntimeEnvBuilder::new()
-        .with_disk_manager_builder(validated_disk_manager(files, Arc::clone(&live))?)
+        .with_disk_manager_builder(ValidatedSpillDisk::new(files)?.builder(Some(scope)))
         .build_arc()?;
     let batch = list_batch()?;
     let manager = manager(runtime, batch.schema());
@@ -355,25 +355,83 @@ async fn live_spill_files_are_released_once_every_file_is_deleted() -> Result<()
         first.path().unwrap().to_path_buf(),
         second.path().unwrap().to_path_buf(),
     );
-    assert_eq!(live.count(), 2);
 
-    let mut released = std::pin::pin!(live.released());
+    let mut released = std::pin::pin!(release.released());
     assert!(futures::poll!(released.as_mut()).is_pending());
     drop(first);
     assert!(!first_path.exists());
-    assert_eq!(live.count(), 1);
+    // The disk manager can still create a file.
+    drop(manager);
     assert!(futures::poll!(released.as_mut()).is_pending());
     // A file another holder still references is not released.
     let held = Arc::clone(&second);
     drop(second);
     assert!(futures::poll!(released.as_mut()).is_pending());
     drop(held);
-    // The file is deleted before it is counted out.
+    // The file is deleted before it releases the scope.
     assert!(!second_path.exists());
-    assert_eq!(live.count(), 0);
     assert!(futures::poll!(released.as_mut()).is_ready());
-    // With nothing on disk the wait completes at once.
-    live.released().await;
+    Ok(())
+}
+
+/// Creates stock spill files, and parks once each is on disk, before it is
+/// returned to the factory that wraps it.
+#[derive(Debug)]
+struct ParkingFiles {
+    files: Arc<datafusion::execution::disk_manager::DiskManager>,
+    created: std::sync::Mutex<std::sync::mpsc::Sender<std::path::PathBuf>>,
+    resume: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl datafusion::execution::TempFileFactory for ParkingFiles {
+    fn create_temp_file(&self, description: &str) -> Result<Arc<dyn SpillFile>> {
+        let file = self.files.create_tmp_file(description)?;
+        let path = file.path().unwrap().to_path_buf();
+        self.created.lock().unwrap().send(path).unwrap();
+        self.resume.lock().unwrap().recv().unwrap();
+        Ok(file)
+    }
+}
+
+/// A file already on disk but not yet returned to the validating factory is
+/// waited for: the read cannot return between its creation and its tracking.
+#[tokio::test]
+async fn a_spill_file_on_disk_before_it_is_returned_holds_the_query_open() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (created_tx, created) = std::sync::mpsc::channel();
+    let (resume, resume_rx) = std::sync::mpsc::channel();
+    let stock = Arc::new(
+        DiskManagerBuilder::default()
+            .with_mode(DiskManagerMode::Directories(vec![dir.path().to_path_buf()]))
+            .build()?,
+    );
+    let parking = DiskManagerBuilder::default().with_temp_file_factory(Arc::new(ParkingFiles {
+        files: stock,
+        created: std::sync::Mutex::new(created_tx),
+        resume: std::sync::Mutex::new(resume_rx),
+    }));
+    let (scope, release) = query_spill_scope();
+    let runtime = RuntimeEnvBuilder::new()
+        .with_disk_manager_builder(ValidatedSpillDisk::new(parking)?.builder(Some(scope)))
+        .build_arc()?;
+    // The query's own context is gone; only its spilling task holds it.
+    let task = std::thread::spawn(move || {
+        let file = runtime.disk_manager.create_tmp_file("parked").unwrap();
+        drop(file);
+        drop(runtime);
+    });
+    let path = created.recv().unwrap();
+    assert!(path.exists());
+    let mut released = std::pin::pin!(release.released());
+    assert!(
+        futures::poll!(released.as_mut()).is_pending(),
+        "the wait completed while {} is on disk",
+        path.display()
+    );
+    resume.send(()).unwrap();
+    task.join().unwrap();
+    released.await;
+    assert!(!path.exists());
     Ok(())
 }
 
