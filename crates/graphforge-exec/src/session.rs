@@ -31,6 +31,7 @@ use datafusion::catalog::Session;
 use datafusion::common::DFSchema;
 use datafusion::common::DataFusionError;
 use datafusion::common::ParamValues;
+use datafusion::common::config::SpillCompression;
 use datafusion::common::tree_node::Transformed;
 use datafusion::execution::SessionStateBuilder;
 use datafusion::execution::TaskContext;
@@ -979,6 +980,11 @@ impl ExecutionSession {
             .options_mut()
             .optimizer
             .hash_join_single_partition_threshold = 1024 * 1024;
+        // Sorts, aggregates, repartitions and sort-merge and nested-loop
+        // joins write their spill files as LZ4-frame compressed Arrow IPC
+        // instead of DataFusion's uncompressed default. The query's spill cap
+        // counts the compressed bytes on disk (#2372).
+        config.options_mut().execution.spill_compression = SpillCompression::Lz4Frame;
 
         let memory_budget = usize::try_from(resources.memory_budget_bytes).unwrap_or(usize::MAX);
         size_sort_merge_reservation(&mut config, memory_budget, resources.target_partitions);
