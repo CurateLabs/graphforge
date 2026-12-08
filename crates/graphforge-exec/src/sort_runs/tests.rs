@@ -35,6 +35,11 @@ fn wide_batch(view: bool) -> RecordBatch {
     .unwrap()
 }
 
+/// The bytes the operator charges while it holds `batch`: each buffer once.
+fn held_bytes(batch: &RecordBatch) -> usize {
+    RecordBatchMemoryTracker::new().count_batch_with_array_overhead(batch)
+}
+
 fn context(pool: &Arc<QueryMemoryPool>) -> Arc<TaskContext> {
     let runtime = RuntimeEnvBuilder::new()
         .with_memory_pool(Arc::clone(pool) as Arc<dyn MemoryPool>)
@@ -45,7 +50,7 @@ fn context(pool: &Arc<QueryMemoryPool>) -> Arc<TaskContext> {
 
 async fn assert_compact_runs(view: bool) {
     let batch = wide_batch(view);
-    let source_bytes = batch.get_array_memory_size();
+    let source_bytes = held_bytes(&batch);
     assert!(source_bytes > 10 * RUN_BYTES);
     let source = MemorySourceConfig::try_new_exec(
         &[vec![RecordBatch::new_empty(batch.schema()), batch.clone()]],
@@ -143,7 +148,7 @@ fn sizing_many_view_runs_does_not_repeatedly_scan_the_remaining_batch() {
 #[tokio::test]
 async fn dropping_a_partial_run_stream_releases_its_pending_source_charge() {
     let batch = wide_batch(false);
-    let source_bytes = batch.get_array_memory_size();
+    let source_bytes = held_bytes(&batch);
     let source =
         MemorySourceConfig::try_new_exec(&[vec![batch.clone()]], batch.schema(), None).unwrap();
     let plan = SortRunCoalesceExec::new(source, RUN_BYTES);
@@ -162,6 +167,9 @@ fn stream_from_results(
 ) -> SortRunCoalesceStream {
     let input = RecordBatchStreamAdapter::new(Arc::clone(&schema), futures::stream::iter(batches));
     SortRunCoalesceStream {
+        retained: Arc::new(RetainedInput::new(
+            &(Arc::clone(pool) as Arc<dyn MemoryPool>),
+        )),
         schema,
         input: Some(Box::pin(input)),
         run_bytes: RUN_BYTES,
@@ -220,7 +228,7 @@ async fn a_full_pool_refuses_pending_input_without_retaining_unaccounted_rows() 
 #[tokio::test]
 async fn a_refused_compact_copy_releases_the_admitted_pending_source() {
     let batch = wide_batch(false);
-    let source_bytes = batch.get_array_memory_size();
+    let source_bytes = held_bytes(&batch);
     let pool = Arc::new(QueryMemoryPool::new(source_bytes));
     let mut stream = stream_from_results(batch.schema(), vec![Ok(batch)], &pool);
     assert!(matches!(
@@ -327,7 +335,8 @@ impl MemoryPool for CompactSourcePool {
         {
             assert_eq!(bytes, self.source_bytes);
         } else {
-            assert_eq!(reservation.size(), self.source_bytes);
+            // Every copy is admitted while the source is the only charge.
+            assert_eq!(self.inner.reserved(), self.source_bytes);
         }
         self.inner.try_grow(reservation, bytes)
     }
@@ -340,7 +349,7 @@ impl MemoryPool for CompactSourcePool {
 async fn execute_nested_runs(batch: &RecordBatch, capacity: usize) -> Vec<RecordBatch> {
     let pool = Arc::new(CompactSourcePool {
         inner: QueryMemoryPool::new(capacity),
-        source_bytes: batch.get_array_memory_size(),
+        source_bytes: held_bytes(batch),
         requests: std::sync::atomic::AtomicUsize::new(0),
     });
     let source =
@@ -362,7 +371,7 @@ async fn execute_nested_runs(batch: &RecordBatch, capacity: usize) -> Vec<Record
         assert_eq!(
             pool.reserved(),
             if emitted < batch.num_rows() {
-                batch.get_array_memory_size()
+                held_bytes(batch)
             } else {
                 0
             },
@@ -384,7 +393,7 @@ async fn execute_nested_runs(batch: &RecordBatch, capacity: usize) -> Vec<Record
 #[tokio::test]
 async fn selected_nested_windows_fit_a_fixed_pool_with_exact_roomy_oracle() {
     let batch = nested_batch();
-    let source_bytes = batch.get_array_memory_size();
+    let source_bytes = held_bytes(&batch);
     assert!(source_bytes > 8 * RUN_BYTES);
     let roomy = execute_nested_runs(&batch, 16 * 1024 * 1024).await;
     // Fixed allowance, independent of either the old or replacement estimate.
@@ -526,12 +535,10 @@ fn dictionary_and_list_view_bounds_keep_whole_children() {
 #[tokio::test]
 async fn nested_compaction_releases_source_on_drop_and_ordinary_error() {
     let batch = nested_batch();
-    let pool = Arc::new(QueryMemoryPool::new(
-        batch.get_array_memory_size() + 2 * RUN_BYTES,
-    ));
+    let pool = Arc::new(QueryMemoryPool::new(held_bytes(&batch) + 2 * RUN_BYTES));
     let mut stream = stream_from_results(batch.schema(), vec![Ok(batch.clone())], &pool);
     assert!(stream.next().await.unwrap().is_ok());
-    assert_eq!(pool.reserved(), batch.get_array_memory_size());
+    assert_eq!(pool.reserved(), held_bytes(&batch));
     drop(stream);
     assert_eq!(pool.reserved(), 0);
 
@@ -569,7 +576,7 @@ async fn genuinely_oversized_nested_row_refuses_before_the_compact_copy() {
         None,
     ));
     let batch = batch_with_column(list);
-    let source_bytes = batch.get_array_memory_size();
+    let source_bytes = held_bytes(&batch);
     let admitted_copy = compact_charge(&batch.slice(0, 1));
     let pool = Arc::new(QueryMemoryPool::new(source_bytes + RUN_BYTES));
     let mut stream = stream_from_results(batch.schema(), vec![Ok(batch)], &pool);
@@ -715,7 +722,7 @@ fn dictionary_copy_bound_covers_simultaneous_merge_workspace() {
 #[tokio::test]
 async fn dictionary_merge_workspace_fits_fixed_headroom_and_releases_on_drop() {
     let batch = dictionary_workspace_batch();
-    let source_bytes = batch.get_array_memory_size();
+    let source_bytes = held_bytes(&batch);
     let mut outputs = Vec::new();
     for capacity in [16 * 1024 * 1024, source_bytes + 2 * RUN_BYTES] {
         let pool = Arc::new(QueryMemoryPool::new(capacity));
@@ -848,4 +855,186 @@ async fn a_run_of_one_merge_chunk_still_takes_the_next_batch() {
     let runs = runs_of(batches, 8_192).await;
     assert_eq!(runs.len(), 2);
     assert!(runs.iter().all(|run| run.num_rows() == 2 * rows));
+}
+
+/// Batches of `PARTITIONS` partitions whose list rows all reference ranges of
+/// one shared child allocation, as an exchange or an expansion that repeats a
+/// list value emits them. Each batch's `get_array_memory_size` counts the
+/// whole child.
+fn shared_child_partitions(
+    partitions: usize,
+    batches: usize,
+    rows: usize,
+) -> Vec<Vec<RecordBatch>> {
+    use arrow::array::ListArray;
+    use arrow_buffer::OffsetBuffer;
+
+    const ITEMS_PER_ROW: usize = 1_024;
+    let total = partitions * batches * rows;
+    let values: ArrayRef = Arc::new(Int64Array::from_iter_values(
+        (0..total * ITEMS_PER_ROW).map(|value| value as i64),
+    ));
+    let list: ArrayRef = Arc::new(ListArray::new(
+        Arc::new(Field::new("item", DataType::Int64, true)),
+        OffsetBuffer::from_lengths(std::iter::repeat_n(ITEMS_PER_ROW, total)),
+        values,
+        None,
+    ));
+    // Descending keys, so every partition must really be reordered.
+    let keys: ArrayRef = Arc::new(Int64Array::from_iter_values(
+        (0..total).map(|row| (total - row) as i64),
+    ));
+    let whole = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new("key", DataType::Int64, false),
+            Field::new("items", list.data_type().clone(), true),
+        ])),
+        vec![keys, list],
+    )
+    .unwrap();
+    (0..partitions)
+        .map(|partition| {
+            (0..batches)
+                .map(|batch| whole.slice((partition * batches + batch) * rows, rows))
+                .collect()
+        })
+        .collect()
+}
+
+/// Passes its input through, holding every partition after its first batch
+/// until all partitions have one, and at its end until all partitions end.
+/// The coalescer below each partition then holds an input batch at once, and
+/// the sort above each partition all of its input, as parallel partitions do.
+#[derive(Debug)]
+struct FirstBatchBarrierExec {
+    input: Arc<dyn ExecutionPlan>,
+    barrier: Arc<tokio::sync::Barrier>,
+}
+
+impl DisplayAs for FirstBatchBarrierExec {
+    fn fmt_as(&self, _t: DisplayFormatType, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "FirstBatchBarrierExec")
+    }
+}
+
+impl ExecutionPlan for FirstBatchBarrierExec {
+    fn name(&self) -> &str {
+        "FirstBatchBarrierExec"
+    }
+
+    fn properties(&self) -> &Arc<PlanProperties> {
+        self.input.properties()
+    }
+
+    fn apply_expressions(
+        &self,
+        _f: &mut dyn FnMut(
+            &Arc<dyn datafusion::physical_expr::PhysicalExpr>,
+        ) -> Result<datafusion::common::tree_node::TreeNodeRecursion>,
+    ) -> Result<datafusion::common::tree_node::TreeNodeRecursion> {
+        Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        vec![&self.input]
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        mut children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        Ok(Arc::new(Self {
+            input: children.pop().expect("one child"),
+            barrier: Arc::clone(&self.barrier),
+        }))
+    }
+
+    fn execute(
+        &self,
+        partition: usize,
+        context: Arc<TaskContext>,
+    ) -> Result<SendableRecordBatchStream> {
+        let input = self.input.execute(partition, context)?;
+        let stream = futures::stream::unfold(
+            (input, Arc::clone(&self.barrier), true),
+            |(mut input, barrier, first)| async move {
+                let item = input.next().await;
+                if first || item.is_none() {
+                    barrier.wait().await;
+                }
+                item.map(|item| (item, (input, barrier, false)))
+            },
+        );
+        Ok(Box::pin(RecordBatchStreamAdapter::new(
+            self.schema(),
+            stream,
+        )))
+    }
+}
+
+/// Every partition holds a batch of one shared allocation at once. Charged in
+/// full per partition, those batches alone took more than the pool, and the
+/// input was refused before the sorts could spill. Charged once per buffer,
+/// the shared allocation fits, and the sorts spill the data that does not.
+#[tokio::test]
+async fn a_partitioned_sort_of_shared_input_larger_than_the_pool_spills() {
+    use datafusion::physical_expr::expressions::col;
+    use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
+    use datafusion::physical_plan::collect_partitioned;
+
+    const PARTITIONS: usize = 8;
+    const BATCHES: usize = 6;
+    const ROWS: usize = 64;
+    let input = shared_child_partitions(PARTITIONS, BATCHES, ROWS);
+    let schema = input[0][0].schema();
+    let shared = held_bytes(&input[0][0]);
+    // The shared allocation fits, but the sorted copies of the input, which
+    // every sort holds at once, do not fit beside the other consumers.
+    let pool_bytes = 5 * shared / 2;
+    // Each partition's batch alone counts the whole shared child: all of
+    // them together are three times the pool.
+    assert!(PARTITIONS * input[0][0].get_array_memory_size() >= 3 * pool_bytes);
+    let source = MemorySourceConfig::try_new_exec(&input, Arc::clone(&schema), None).unwrap();
+    let coalesced = Arc::new(SortRunCoalesceExec::new(
+        source,
+        sort_run_bytes(pool_bytes, PARTITIONS),
+    ));
+    let held = Arc::new(FirstBatchBarrierExec {
+        input: coalesced,
+        barrier: Arc::new(tokio::sync::Barrier::new(PARTITIONS)),
+    });
+    let ordering = LexOrdering::new(vec![PhysicalSortExpr::new_default(
+        col("key", &schema).unwrap(),
+    )])
+    .unwrap();
+    let sort = Arc::new(SortExec::new(ordering, held).with_preserve_partitioning(true));
+
+    let pool = Arc::new(QueryMemoryPool::new(pool_bytes));
+    let runtime = RuntimeEnvBuilder::new()
+        .with_memory_pool(Arc::clone(&pool) as Arc<dyn MemoryPool>)
+        .build_arc()
+        .unwrap();
+    let mut config = datafusion::prelude::SessionConfig::new().with_target_partitions(PARTITIONS);
+    config.options_mut().execution.sort_spill_reservation_bytes = pool_bytes / PARTITIONS / 8;
+    let context = SessionContext::new_with_config_rt(config, runtime).task_ctx();
+
+    let output = collect_partitioned(Arc::clone(&sort) as Arc<dyn ExecutionPlan>, context)
+        .await
+        .expect("the sorts spill instead of exhausting the pool");
+    assert!(
+        sort.metrics().unwrap().spill_count().unwrap() > 0,
+        "the sorted input does not fit beside the shared allocation, so the sorts spill"
+    );
+    for (partition, batches) in input.iter().zip(&output) {
+        let expected = concat_batches(&schema, partition).unwrap();
+        let expected = arrow::compute::take_record_batch(
+            &expected,
+            &arrow::compute::sort_to_indices(expected.column(0), None, None).unwrap(),
+        )
+        .unwrap();
+        let actual = concat_batches(&schema, batches).unwrap();
+        assert_eq!(actual.num_rows(), BATCHES * ROWS);
+        assert_eq!(actual, expected);
+    }
+    assert_eq!(pool.reserved(), 0);
 }

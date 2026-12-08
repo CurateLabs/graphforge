@@ -15,10 +15,21 @@
 //! reservation cover its merge chunk and row keys, whatever the pool size or
 //! partition count. It changes batch boundaries only: rows, their order within
 //! a partition, and partitioning are preserved, and sort results are identical.
+//!
+//! The input batches the runs are cut from are charged to the pool while they
+//! are held, each buffer once for all partitions of the operator. Input batches
+//! can share their buffers: the partitions of an exchange, or the rows of an
+//! expansion that repeat one list value, can all reference a single large
+//! child allocation. Charging every batch its full
+//! [`RecordBatch::get_array_memory_size`] counted that allocation once per
+//! partition holding a batch of it: eight partitions each holding a batch whose
+//! 300 MB list child they all share charged 2.4 GB to a 2 GB pool, which
+//! refused the input before the sorts above could spill, although the process
+//! held about 1 GB.
 
 use std::fmt;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::task::{Context, Poll};
 
 use arrow::array::{Array, AsArray, make_array};
@@ -28,9 +39,10 @@ use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TreeNode};
+use datafusion::common::utils::memory::RecordBatchMemoryTracker;
 use datafusion::common::{DataFusionError, Result};
 use datafusion::execution::TaskContext;
-use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::{ChildrenPropertiesMode, ReplaceChildrenOptions};
@@ -113,6 +125,48 @@ pub(crate) struct SortRunCoalesceExec {
     run_bytes: usize,
     force_sort: bool,
     props: Arc<PlanProperties>,
+    /// The input held by the partitions of the current execution.
+    retained: Mutex<Weak<RetainedInput>>,
+}
+
+/// The input batches every partition of one execution holds, charged to the
+/// pool once per buffer however many held batches share it.
+#[derive(Debug)]
+struct RetainedInput {
+    pool: Arc<dyn MemoryPool>,
+    /// Charges a buffer when the first held batch references it and releases
+    /// it when the last one is released; the reservation holds that total.
+    state: Mutex<(RecordBatchMemoryTracker, MemoryReservation)>,
+}
+
+impl RetainedInput {
+    fn new(pool: &Arc<dyn MemoryPool>) -> Self {
+        Self {
+            pool: Arc::clone(pool),
+            state: Mutex::new((
+                RecordBatchMemoryTracker::new(),
+                MemoryConsumer::new("SortRunCoalesceInput").register(pool),
+            )),
+        }
+    }
+
+    /// Charge the buffers of `batch` that no held batch already references.
+    fn retain(&self, batch: &RecordBatch) -> Result<()> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let (tracker, reservation) = &mut *state;
+        let added = tracker.count_batch_with_array_overhead(batch);
+        reservation.try_grow(added).inspect_err(|_| {
+            tracker.uncount_batch_with_array_overhead(batch);
+        })
+    }
+
+    /// Release the buffers of a retained `batch` that no other held batch
+    /// references. Call it before the batch is dropped or handed on.
+    fn release(&self, batch: &RecordBatch) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let (tracker, reservation) = &mut *state;
+        reservation.shrink(tracker.uncount_batch_with_array_overhead(batch));
+    }
 }
 
 impl SortRunCoalesceExec {
@@ -146,7 +200,21 @@ impl SortRunCoalesceExec {
             run_bytes,
             force_sort,
             props,
+            retained: Mutex::new(Weak::new()),
         }
+    }
+
+    /// The input charge shared by the partitions executing against `pool`.
+    fn retained_input(&self, pool: &Arc<dyn MemoryPool>) -> Arc<RetainedInput> {
+        let mut retained = self.retained.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(current) = retained.upgrade()
+            && Arc::ptr_eq(&current.pool, pool)
+        {
+            return current;
+        }
+        let current = Arc::new(RetainedInput::new(pool));
+        *retained = Arc::downgrade(&current);
+        current
     }
 }
 
@@ -213,6 +281,7 @@ impl ExecutionPlan for SortRunCoalesceExec {
         let reservation = MemoryConsumer::new(format!("SortRunCoalesce[{partition}]"))
             .register(context.memory_pool());
         Ok(Box::pin(SortRunCoalesceStream {
+            retained: self.retained_input(context.memory_pool()),
             schema: self.input.schema(),
             input: Some(input),
             run_bytes: self.run_bytes,
@@ -227,10 +296,14 @@ impl ExecutionPlan for SortRunCoalesceExec {
 }
 
 struct SortRunCoalesceStream {
+    /// Charges the input batches this stream holds in `buffered` and `pending`.
+    retained: Arc<RetainedInput>,
     schema: SchemaRef,
     input: Option<SendableRecordBatchStream>,
     run_bytes: usize,
     buffered: Vec<RecordBatch>,
+    /// Sum of the buffered batches' [`RecordBatch::get_array_memory_size`]:
+    /// sizes the run and bounds its concatenation copy.
     buffered_bytes: usize,
     buffered_rows: usize,
     /// Rows in one merge chunk: the session's output batch size.
@@ -238,16 +311,26 @@ struct SortRunCoalesceStream {
     // Slices share the source allocation. Keep and charge that allocation until
     // the last compact window has been emitted; never give those slices to a sort.
     pending: Option<(RecordBatch, usize)>,
+    /// Charges the copies this stream makes until it hands them on.
     reservation: MemoryReservation,
 }
 
 impl SortRunCoalesceStream {
-    fn fail(&mut self, error: DataFusionError) -> Poll<Option<Result<RecordBatch>>> {
-        self.input = None;
-        self.pending = None;
-        self.buffered.clear();
+    /// Drop every held input batch, releasing its charge first.
+    fn release_input(&mut self) {
+        if let Some((source, _)) = self.pending.take() {
+            self.retained.release(&source);
+        }
+        for batch in self.buffered.drain(..) {
+            self.retained.release(&batch);
+        }
         self.buffered_bytes = 0;
         self.buffered_rows = 0;
+    }
+
+    fn fail(&mut self, error: DataFusionError) -> Poll<Option<Result<RecordBatch>>> {
+        self.input = None;
+        self.release_input();
         self.reservation.free();
         Poll::Ready(Some(Err(error)))
     }
@@ -282,12 +365,15 @@ impl SortRunCoalesceStream {
             0
         };
         let run = match self.buffered.len() {
-            1 => Ok(self.buffered.pop().expect("one buffered batch")),
+            // Handed on whole: the sort charges it from here.
+            1 => Ok(self.buffered[0].clone()),
             _ => concat_batches(&self.schema, &self.buffered)
                 .map_err(|error| DataFusionError::ArrowError(Box::new(error), None)),
         };
-        self.buffered.clear();
-        self.reservation.shrink(self.buffered_bytes + copied);
+        for batch in self.buffered.drain(..) {
+            self.retained.release(&batch);
+        }
+        self.reservation.shrink(copied);
         self.buffered_bytes = 0;
         self.buffered_rows = 0;
         run
@@ -325,9 +411,7 @@ impl SortRunCoalesceStream {
         }
         if low == remaining {
             let (source, _) = self.pending.take().expect("pending source");
-            let held = source.get_array_memory_size();
-            drop(source);
-            self.reservation.shrink(held);
+            self.retained.release(&source);
         } else {
             self.pending.as_mut().expect("pending source").1 += low;
         }
@@ -639,7 +723,7 @@ impl Stream for SortRunCoalesceStream {
                         continue;
                     }
                     let size = batch.get_array_memory_size();
-                    if let Err(error) = self.reservation.try_grow(size) {
+                    if let Err(error) = self.retained.retain(&batch) {
                         return self.fail(error);
                     }
                     if size > self.run_bytes && batch.num_rows() > 1 {
@@ -688,6 +772,12 @@ impl Stream for SortRunCoalesceStream {
                 }
             }
         }
+    }
+}
+
+impl Drop for SortRunCoalesceStream {
+    fn drop(&mut self) {
+        self.release_input();
     }
 }
 
