@@ -11,6 +11,12 @@
 //! in an ancestor's. Every level from the process's cgroup to the root bounds the
 //! process, so the tightest remaining limit wins.
 //!
+//! A v2 level's limit is the smaller of `memory.max` and `memory.high`, either
+//! of which may be `max` for none. Above `memory.high` the kernel throttles the
+//! process and reclaims aggressively, so a build planned past it stalls in
+//! direct reclaim rather than failing; the scratch-file build must be chosen
+//! instead. v1 has no throttle threshold: its limit is `memory.limit_in_bytes`.
+//!
 //! A level's usage (`memory.current`, or v1 `memory.usage_in_bytes`) includes the
 //! page cache charged to it, which the kernel reclaims on demand before the limit
 //! is hit (#2360). Like `MemAvailable` does machine-wide, a level's headroom adds
@@ -47,6 +53,15 @@ impl Hierarchy {
         match self {
             Self::V2 => "memory.max",
             Self::V1 => "memory.limit_in_bytes",
+        }
+    }
+
+    /// The throttle threshold above which the kernel reclaims aggressively; v2
+    /// writes `max` for none, and v1 has no such file.
+    fn throttle(self) -> Option<&'static str> {
+        match self {
+            Self::V2 => Some("memory.high"),
+            Self::V1 => None,
         }
     }
 
@@ -144,7 +159,9 @@ fn reclaimable_file_bytes(stat: Option<&str>, hierarchy: Hierarchy) -> u64 {
 
 /// Bytes the process can still claim: the smaller of `MemAvailable` and the
 /// remaining headroom of every cgroup level, v2 or v1, that has a numeric
-/// limit. A level's headroom is its limit minus the part of its usage that is
+/// limit. A v2 level's limit is the smaller of its numeric `memory.max` and
+/// `memory.high`; a v1 level's is `memory.limit_in_bytes`. A level's headroom is
+/// its limit minus the part of its usage that is
 /// not reclaimable page cache ([`reclaimable_file_bytes`]), so it never exceeds
 /// the limit. `None` when nothing is readable.
 pub(super) fn claimable_bytes(
@@ -162,8 +179,14 @@ pub(super) fn claimable_bytes(
         let number = |name: &str| {
             read(&format!("{directory}/{name}")).and_then(|text| text.trim().parse::<u64>().ok())
         };
-        // v2 `max` is not a number: this level imposes no limit.
-        let Some(limit) = number(hierarchy.limit()) else {
+        // v2 `max` is not a number: that file imposes no limit, and a level
+        // with neither a numeric hard limit nor a throttle imposes none at all.
+        let throttle = hierarchy.throttle().and_then(&number);
+        let Some(limit) = [number(hierarchy.limit()), throttle]
+            .into_iter()
+            .flatten()
+            .min()
+        else {
             continue;
         };
         let stat = read(&format!("{directory}/memory.stat"));
@@ -322,6 +345,82 @@ mod tests {
         ]);
         let claimable = claimable_bytes(Some(&meminfo(120)), Some("0::/a/b/c"), &read);
         assert_eq!(claimable, Some(15 * GIB));
+    }
+
+    #[test]
+    fn a_v2_level_is_bounded_by_the_smaller_of_memory_max_and_memory_high() {
+        let cgroup = Some("0::/a/b\n");
+        let claimable = |entries: &[(&str, &str)]| {
+            claimable_bytes(Some(&meminfo(120)), cgroup, &files(entries)).map(|bytes| bytes / GIB)
+        };
+        // memory.high below memory.max on the process's own level sets the
+        // budget, and the headroom rule applies against it: 12 GiB throttle,
+        // 6 GiB used of which 4 - 1 GiB is reclaimable cache, so 9 GiB remain.
+        let stat = v2_stat(3, 1, 1, 0, 0);
+        assert_eq!(
+            claimable(&[
+                ("/sys/fs/cgroup/a/b/memory.max", "17179869184\n"),
+                ("/sys/fs/cgroup/a/b/memory.high", "12884901888\n"),
+                ("/sys/fs/cgroup/a/b/memory.current", "6442450944\n"),
+                ("/sys/fs/cgroup/a/b/memory.stat", &stat),
+                ("/sys/fs/cgroup/a/memory.max", "max\n"),
+                ("/sys/fs/cgroup/a/memory.high", "max\n"),
+            ]),
+            Some(9)
+        );
+        // memory.high = max leaves memory.max as the level's limit.
+        assert_eq!(
+            claimable(&[
+                ("/sys/fs/cgroup/a/b/memory.max", "17179869184\n"),
+                ("/sys/fs/cgroup/a/b/memory.high", "max\n"),
+                ("/sys/fs/cgroup/a/b/memory.current", "6442450944\n"),
+                ("/sys/fs/cgroup/a/b/memory.stat", &stat),
+            ]),
+            Some(13)
+        );
+        // memory.high above memory.max does not loosen the hard limit.
+        assert_eq!(
+            claimable(&[
+                ("/sys/fs/cgroup/a/b/memory.max", "17179869184\n"),
+                ("/sys/fs/cgroup/a/b/memory.high", "34359738368\n"),
+                ("/sys/fs/cgroup/a/b/memory.current", "6442450944\n"),
+                ("/sys/fs/cgroup/a/b/memory.stat", &stat),
+            ]),
+            Some(13)
+        );
+        // memory.high on an ancestor whose memory.max is `max` bounds the
+        // process, with the ancestor's own usage and cache: 10 GiB throttle,
+        // 7 GiB used of which 2 GiB is reclaimable, so 5 GiB remain.
+        assert_eq!(
+            claimable(&[
+                ("/sys/fs/cgroup/a/b/memory.max", "17179869184\n"),
+                ("/sys/fs/cgroup/a/b/memory.high", "max\n"),
+                ("/sys/fs/cgroup/a/b/memory.current", "6442450944\n"),
+                ("/sys/fs/cgroup/a/b/memory.stat", &stat),
+                ("/sys/fs/cgroup/a/memory.max", "max\n"),
+                ("/sys/fs/cgroup/a/memory.high", "10737418240\n"),
+                ("/sys/fs/cgroup/a/memory.current", "7516192768\n"),
+                ("/sys/fs/cgroup/a/memory.stat", &v2_stat(1, 1, 0, 0, 0)),
+            ]),
+            Some(5)
+        );
+    }
+
+    #[test]
+    fn a_v1_level_ignores_a_memory_high_file() {
+        // v1 has no throttle threshold: a stray memory.high in the v1 memory
+        // controller's directory is not an input.
+        let read = files(&[
+            (
+                "/sys/fs/cgroup/memory/x/memory.limit_in_bytes",
+                "8589934592\n",
+            ),
+            ("/sys/fs/cgroup/memory/x/memory.high", "1073741824\n"),
+        ]);
+        assert_eq!(
+            claimable_bytes(Some(&meminfo(120)), Some("4:memory:/x\n"), &read),
+            Some(8 * GIB)
+        );
     }
 
     #[test]
