@@ -34,9 +34,9 @@ atomicity and the preservation of the prior `CURRENT` are unchanged. See
 Byte stability is a property *within* one GraphForge version. It is not a
 promise across versions. v0.7.0 moves the engine to stock DataFusion 56 and
 Arrow/Parquet 60.2, and Arrow 60 writes different Parquet shard and IPC bytes
-than Arrow 58.4 did for identical logical input. Every published artifact
-written through Arrow changes: topology and CSR shards, property fragments,
-portable bundles and the Hub fixture's source tree and package.
+than the historical v0.6.x Arrow 58.4 did for identical logical input. Every
+published artifact written through Arrow changes: topology and CSR shards,
+property fragments, portable bundles and the Hub fixture's source tree and package.
 
 **No compatibility (maintainer decision, 2026-11-25).** v0.7.0 does not reopen
 v0.6.x projects, and v0.6.x readers do not open v0.7.0 projects. There are no

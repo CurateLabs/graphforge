@@ -21,6 +21,14 @@ boundary), ADR 0045 (ingest authentication regime); epic #1504 and its children
 #1508 (scheduling and cancellation), #1509 (integrated experiment and this
 record); #1448 (shaping parallelism), #1387 (ingest floor).
 
+## Revisit trigger fired: DataFusion 56 range repartitioning (#2375)
+
+#2362 moved `main` to DataFusion 56.0.0, which adds `Partitioning::Range` with
+caller-supplied split points, routed by `RepartitionExec`. That meets the
+partitioning row's trigger and this record's `revisit_when`. The decision
+stands unchanged until #2375 re-examines it against the #1506 incompatibility
+proofs; the evidence below remains the historical DataFusion 54.1.0 / Arrow 58.4.0 record.
+
 ## Later decision: ADR 0047
 
 The maintainers took the two decisions this record reserved.
@@ -66,8 +74,9 @@ and cancellation. No mechanism is migrated to a library by this record. Two
 bounded hybrids are recorded as designated designs with named triggers, and
 one small in-place repair is scheduled.
 
-Every conclusion below is bounded to the tested mechanism, design, pins
-(`arrow` 58.4.0, `datafusion` 54.1.0, `tokio` 1.53.1, `rayon` 1.12.0), host
+Every conclusion below is bounded to the tested mechanism, design, pins at the
+time of the decision (historical: `arrow` 58.4.0, `datafusion` 54.1.0, `tokio`
+1.53.1, `rayon` 1.12.0), host
 (16 logical CPUs, ext4 on md RAID 1) and scales (S18 and S20). None is a
 verdict on these libraries in general, or on all library reuse.
 
@@ -76,7 +85,7 @@ verdict on these libraries in general, or on all library reuse.
 | Mechanism | Decision | Evidence | Confidence | Revisit when |
 | --- | --- | --- | --- | --- |
 | Partition sorting | **Retain** `sort_unstable` with the offset comparator | #1506: Arrow and DataFusion sorts publish identical bytes; complete ingest within about 1% and not faster; +21–45 MiB RSS; kernel 1.9–3.3× slower; no custom code removed | High | Partition sorting becomes a measurable share of ingest |
-| Partitioning | **Retain** recorded range splitters and family routing | #1506: six independently reviewed incompatibility proofs; DataFusion 54 has no range partitioning; hash partitions break concatenation order and are not a recordable format parameter | High | DataFusion gains caller-supplied range partitioning, or Arrow a split-point routing kernel |
+| Partitioning | **Retain** recorded range splitters and family routing | #1506: six independently reviewed incompatibility proofs; DataFusion 54 (the historical decision pin) has no range partitioning; hash partitions break concatenation order and are not a recordable format parameter | High | DataFusion gains caller-supplied range partitioning, or Arrow a split-point routing kernel |
 | Over-budget partitions | **Retain refusal** as the contract. **Designated hybrid:** DataFusion external `SortExec` for refused partitions only | #1507 and #1509: byte-identical publication for partitions production refuses; with a 1 MiB recorded budget, where 9.2% of S18 and 7.0% of S20 fixed-width partitions go external, it costs +2.7–4.7% wall, +4.5–10.2% CPU and +28–60 MiB validate RSS against production, and its spill writes are invisible to GraphForge evidence | Medium | A production workload hits the partition-budget refusal, or the maintainers decide over-budget partitions must succeed |
 | Spill files as recovery authority | **Never** | #1507: DataFusion runs are unvalidated, unsynced, path-based and invisible to recovery and the allocation ledger | High | DataFusion adds validated spill reads and a caller-supplied file factory |
 | Memory admission | **Retain** GraphForge budgets; a DataFusion pool may only be a sub-budget inside them | #1507: RSS grew while the pool held 64 KiB; the pool counts only explicit reservations | High | — |
@@ -91,8 +100,9 @@ Retaining custom code is a decision this record has to justify, not a default.
 For each retained mechanism the evidence shows one of three things:
 
 - **The library is incompatible with a product contract.** Recorded splitters
-  are durable format authority, and no DataFusion 54 or Arrow 58 partitioner
-  can reproduce them.
+  are durable format authority, and at the historical decision pins no DataFusion 54
+  or Arrow 58 partitioner could reproduce them. DataFusion 56 adds range
+  repartitioning; see the revisit note below.
   Tokio-driven scheduling cannot host a coordinator that itself blocks on a
   runtime.
 - **The library does the same work at more cost and deletes nothing.** The

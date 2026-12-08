@@ -8,7 +8,9 @@ This document satisfies #1505. Spikes must cite it and must not invent speedup t
 
 ## 1. Dependency baseline (version-grounded)
 
-Exact resolved versions from `Cargo.lock` at the baseline revision:
+Exact resolved versions from `Cargo.lock` at the baseline revision. These are
+historical pins: `main` has since moved to DataFusion 56.0.0 and Arrow/Parquet
+60.2.0 (#2362), and the spikes and ADR 0046 were measured on the versions below.
 
 | Crate | Workspace pin | Locked version | Role for #1504 |
 | --- | --- | --- | --- |
@@ -17,9 +19,9 @@ Exact resolved versions from `Cargo.lock` at the baseline revision:
 | `tokio` | `1` (`full`) | `1.53.1` | Async runtime (API/bindings); construction path is primarily sync |
 | `rayon` | `1.10` (via `graphforge-exec`) | `1.12.0` | Parallel CPU in **exec**, not construction shaping workers |
 
-Primary upstream references (version-matched major lines):
+Primary upstream references (matched to the historical baseline major lines):
 
-- Arrow compute kernels / `RecordBatch`: [arrow-rs 58.x](https://docs.rs/arrow/58.4.0/arrow/)
+- Arrow compute kernels / `RecordBatch` (historical baseline): [arrow-rs 58.x](https://docs.rs/arrow/58.4.0/arrow/)
 - DataFusion physical plans, `SortExec`, memory pool, spill: [datafusion 54.x](https://docs.rs/datafusion/54.1.0/datafusion/)
 - Tokio tasks/channels/cancellation: [tokio 1.53](https://docs.rs/tokio/1.53.1/tokio/)
 - Rayon scoped pools: [rayon 1.12](https://docs.rs/rayon/1.12.0/rayon/)
@@ -198,3 +200,4 @@ Per mechanism: **adopt** / **retain** / **hybrid**, with evidence, drawbacks, co
 | Date | Change |
 | --- | --- |
 | 2026-09-20 | Initial inventory and protocol for #1505 against baseline `eeda1467`. |
+| 2026-12-08 | #2370: labelled the §1 dependency pins as the historical baseline after #2362 moved `main` to DataFusion 56.0.0 and Arrow/Parquet 60.2.0. The protocol is unchanged. |
