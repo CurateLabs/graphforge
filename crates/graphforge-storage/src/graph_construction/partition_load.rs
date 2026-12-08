@@ -242,11 +242,19 @@ impl<T> Shared<T> {
 /// out of `consume`. Without it a panicking `consume` never sets `stop`, the
 /// workers wait for window capacity forever, and the scope never joins
 /// (#1564).
+///
+/// `stop` is published under the pool mutex. A worker reads `stop` under that
+/// mutex and then waits on `changed`, which releases it atomically, so a stop
+/// set without the mutex could land between the worker's read and its wait:
+/// the notification would find no waiter and the worker would sleep forever
+/// (#2383). The coordinator holds no pool guard when this drops.
 struct StopOnExit<'a, T>(&'a Shared<T>);
 
 impl<T> Drop for StopOnExit<'_, T> {
     fn drop(&mut self) {
+        let state = self.0.lock();
         self.0.stop.store(true, Ordering::Release);
+        drop(state);
         self.0.changed.notify_all();
     }
 }

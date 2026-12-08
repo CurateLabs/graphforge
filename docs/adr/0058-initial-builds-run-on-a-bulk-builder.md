@@ -100,7 +100,12 @@ functions.
   `MemAvailable` and, at every cgroup level from the process's own (found
   from `/proc/self/cgroup`) to the root, on v2 and on the v1 `memory`
   controller, the level's limit minus its usage that is not reclaimable page
-  cache; with nothing readable the budget is a fixed 4 GiB. Usage includes the
+  cache; with nothing readable the budget is a fixed 4 GiB. A v2 level's limit
+  is the smaller of `memory.max` and `memory.high` (`max` in either means none
+  from that file), because above `memory.high` the kernel throttles the process
+  into direct reclaim, so a resident build planned past it stalls instead of
+  taking the scratch-file route (#2368); v1 has no such threshold and uses
+  `memory.limit_in_bytes`. Usage includes the
   page cache charged to the level, so without that correction the budget
   shrank with whatever the host had cached (#2360). Reclaimable cache is the
   per-cgroup analogue of `MemAvailable`'s page-cache term, read from the

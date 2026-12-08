@@ -1834,9 +1834,10 @@ limits, reproduction commands and validation results.
 ### Integrated query and maintenance assessment (#1207)
 
 The comparison starts after the permanent-storage prerequisites and uses main
-`a3a620c9b2e81108e4a21830c404920c2f948dd4`. Rust 1.96.0, Arrow/Parquet
-58.4.0 and DataFusion 54.1.0 are pinned by the repository. Measurements used
-an admitted ext4 process root on a Ryzen 7 3800X (16 logical CPUs), approximately
+`a3a620c9b2e81108e4a21830c404920c2f948dd4`. The measurements used that commit's
+pins (historical): Rust 1.96.0, Arrow/Parquet 58.4.0 and DataFusion 54.1.0;
+`main` has since moved to DataFusion 56.0.0 and Arrow/Parquet 60.2.0 (#2362).
+Measurements used an admitted ext4 process root on a Ryzen 7 3800X (16 logical CPUs), approximately
 128 GiB RAM and 4 KiB allocation units. Scalar warm medians are the median of three per-process medians, each using
 executions 2–5; they are not pooled medians. Each executable was built once, copied,
 made read-only and SHA-256 checked before and after its subprocess campaign.

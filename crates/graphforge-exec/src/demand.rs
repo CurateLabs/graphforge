@@ -24,7 +24,7 @@ use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::aggregates::AggregateExec;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::filter::FilterExec;
-use datafusion::physical_plan::joins::HashJoinExec;
+use datafusion::physical_plan::joins::{HashJoinExec, NestedLoopJoinExec};
 use datafusion::physical_plan::limit::{GlobalLimitExec, LocalLimitExec};
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
@@ -216,6 +216,24 @@ pub struct JoinSnapshot {
     pub build_memory_bytes: u64,
 }
 
+/// Build-side and spill work for one executed nested-loop join. A join whose
+/// build side outgrows the query pool spills it and re-reads the probe side
+/// once per build chunk; these counters are what that fallback wrote.
+#[doc(hidden)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NestedLoopJoinSnapshot {
+    /// Physical tree encounter order among nested-loop joins.
+    pub ordinal: usize,
+    /// Rows the build side buffered in memory before any spill.
+    pub build_input_rows: u64,
+    /// Spill files the join wrote: the build side plus each probe partition.
+    pub spill_count: u64,
+    /// Rows written to those spill files.
+    pub spilled_rows: u64,
+    /// Bytes written to those spill files.
+    pub spilled_bytes: u64,
+}
+
 /// Completed property-overlay work for one physical tree occurrence.
 /// Counters are logical work/admission observations, not process RSS or
 /// filesystem allocation; repeated shared-plan occurrences are not additive.
@@ -246,6 +264,8 @@ pub struct DemandSnapshot {
     pub sorts: Vec<SortSnapshot>,
     /// Executed hash-join estimates and aggregate work.
     pub joins: Vec<JoinSnapshot>,
+    /// Executed nested-loop joins and what their memory-limited fallback spilled.
+    pub nested_loop_joins: Vec<NestedLoopJoinSnapshot>,
     /// Completed native property-overlay counters.
     pub property_overlays: Vec<PropertyOverlaySnapshot>,
     /// Per-operator observational RSS lifetimes.
@@ -548,6 +568,7 @@ pub(crate) fn record_plan_completion(
     let mut joins = Vec::new();
     let mut property_overlays = Vec::new();
     visit(plan, &mut sorts, &mut joins, &mut property_overlays);
+    let nested_loop_joins = nested_loop_join_snapshots(plan);
     let completion_rss = current_rss_bytes();
     let mut state = CAPTURE
         .lock()
@@ -569,11 +590,41 @@ pub(crate) fn record_plan_completion(
     state.snapshot.hydration = hydration;
     state.snapshot.sorts = sorts;
     state.snapshot.joins = joins;
+    state.snapshot.nested_loop_joins = nested_loop_joins;
     state.snapshot.property_overlays = property_overlays;
     state.snapshot.memory_reserved_before = memory_reserved_before as u64;
     state.snapshot.memory_reserved_after = memory_reserved_after as u64;
     state.snapshot.returned_batch_bytes = returned_batch_bytes as u64;
     state.snapshot.execution_batch_rows = execution_batch_rows as u64;
+}
+
+/// The nested-loop joins of an executed plan, in pre-order, with what each
+/// spilled.
+fn nested_loop_join_snapshots(plan: &Arc<dyn ExecutionPlan>) -> Vec<NestedLoopJoinSnapshot> {
+    fn visit(plan: &Arc<dyn ExecutionPlan>, joins: &mut Vec<NestedLoopJoinSnapshot>) {
+        if plan.downcast_ref::<NestedLoopJoinExec>().is_some() {
+            let metrics = plan.metrics().unwrap_or_default();
+            let count = |value: Option<usize>| value.map_or(0, |value| value as u64);
+            joins.push(NestedLoopJoinSnapshot {
+                ordinal: joins.len(),
+                build_input_rows: count(
+                    metrics
+                        .sum_by_name("build_input_rows")
+                        .map(|value| value.as_usize()),
+                ),
+                spill_count: count(metrics.spill_count()),
+                spilled_rows: count(metrics.spilled_rows()),
+                spilled_bytes: count(metrics.spilled_bytes()),
+            });
+        }
+        for child in plan.children() {
+            visit(child, joins);
+        }
+    }
+
+    let mut joins = Vec::new();
+    visit(plan, &mut joins);
+    joins
 }
 
 /// Record one adjacency rebuild in the calling thread's bound capture.
