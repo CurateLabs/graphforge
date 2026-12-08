@@ -137,7 +137,7 @@ async fn drain(mut stream: SendableRecordBatchStream, first: RecordBatch) -> Vec
 async fn a_final_merge_pass_leaves_the_pool_to_the_rest_of_the_query() {
     let spill = TempDir::new().unwrap();
     let (session, _graph) = session(&spill);
-    let task_ctx = session.ctx.task_ctx();
+    let (task_ctx, release) = session.query_task_context().unwrap();
     assert_eq!(
         task_ctx.runtime_env().disk_manager.max_spill_merge_fan_in(),
         SPILL_MERGE_FAN_IN
@@ -180,5 +180,31 @@ async fn a_final_merge_pass_leaves_the_pool_to_the_rest_of_the_query() {
         "every partition merges several spilled runs: {spills} spills"
     );
     assert_eq!(task_ctx.memory_pool().reserved(), 0);
-    assert_eq!(session.spill_files.count(), 0);
+    // Every spill file, intermediate passes' included, is deleted once the
+    // plan and its context are gone.
+    drop(sort);
+    drop(task_ctx);
+    release.expect("the session spills").released().await;
+    assert_eq!(
+        spill_files_under(spill.path()),
+        Vec::<std::path::PathBuf>::new()
+    );
+}
+
+/// The regular files under `dir`, at any depth. The session's own working
+/// directory lives as long as the session and is not a spill file.
+fn spill_files_under(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut files = Vec::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path);
+            } else {
+                files.push(path);
+            }
+        }
+    }
+    files
 }
