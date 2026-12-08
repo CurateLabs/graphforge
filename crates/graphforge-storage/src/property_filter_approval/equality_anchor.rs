@@ -1,8 +1,10 @@
 //! Share the strict property-equality build of an anchored INNER join.
 //!
-//! Logical null rejection admits the INNER join. The final physical rule runs
-//! after distribution enforcement, so it removes redundant input exchanges
-//! and restores the original output hash distribution after the public swap.
+//! Logical null rejection admits the INNER join. The rule runs after
+//! distribution enforcement, so it removes redundant input exchanges and
+//! restores the original output hash distribution after the public swap, and
+//! before DataFusion's post-optimization filter pushdown, which refuses a swap
+//! once it has built the join's dynamic filter.
 use crate::property_scan::PropertyOverlayExec;
 use arrow::datatypes::DataType;
 use datafusion::common::{DataFusionError, JoinType};
