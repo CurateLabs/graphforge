@@ -18,14 +18,14 @@ use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, SpillMetrics};
 use datafusion::physical_plan::spill::SpillManager;
 use futures::StreamExt;
 
-use super::{CorruptSpillFile, FrameValidator, validated_disk_manager};
+use super::{CorruptSpillFile, FrameValidator, LiveSpillFiles, validated_disk_manager};
 
 fn validated_runtime(dir: &std::path::Path, pool: Arc<dyn MemoryPool>) -> Arc<RuntimeEnv> {
     let files = DiskManagerBuilder::default()
         .with_mode(DiskManagerMode::Directories(vec![dir.to_path_buf()]));
     RuntimeEnvBuilder::new()
         .with_memory_pool(pool)
-        .with_disk_manager_builder(validated_disk_manager(files).unwrap())
+        .with_disk_manager_builder(validated_disk_manager(files, Arc::default()).unwrap())
         .build_arc()
         .unwrap()
 }
@@ -302,7 +302,7 @@ async fn the_session_runtime_validates_spill_files_and_keeps_its_cap() -> Result
         spill_max_bytes: Some(64 * 1024),
         ..Default::default()
     };
-    let (runtime, _) = crate::session::session_runtime(&resources).unwrap();
+    let runtime = crate::session::session_runtime(&resources).unwrap().runtime;
     assert_eq!(runtime.disk_manager.max_temp_directory_size(), 64 * 1024);
     let batch = list_batch()?;
     let manager = manager(Arc::clone(&runtime), batch.schema())
@@ -331,5 +331,48 @@ async fn the_session_runtime_validates_spill_files_and_keeps_its_cap() -> Result
         panic!("the spill cap still applies");
     };
     assert!(error.to_string().contains("allowable limit"), "{error}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_spill_files_are_released_once_every_file_is_deleted() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let live = Arc::new(LiveSpillFiles::default());
+    let files = DiskManagerBuilder::default()
+        .with_mode(DiskManagerMode::Directories(vec![dir.path().to_path_buf()]));
+    let runtime = RuntimeEnvBuilder::new()
+        .with_disk_manager_builder(validated_disk_manager(files, Arc::clone(&live))?)
+        .build_arc()?;
+    let batch = list_batch()?;
+    let manager = manager(runtime, batch.schema());
+    let first = manager
+        .spill_record_batch_and_finish(std::slice::from_ref(&batch), "first")?
+        .unwrap();
+    let second = manager
+        .spill_record_batch_and_finish(std::slice::from_ref(&batch), "second")?
+        .unwrap();
+    let (first_path, second_path) = (
+        first.path().unwrap().to_path_buf(),
+        second.path().unwrap().to_path_buf(),
+    );
+    assert_eq!(live.count(), 2);
+
+    let mut released = std::pin::pin!(live.released());
+    assert!(futures::poll!(released.as_mut()).is_pending());
+    drop(first);
+    assert!(!first_path.exists());
+    assert_eq!(live.count(), 1);
+    assert!(futures::poll!(released.as_mut()).is_pending());
+    // A file another holder still references is not released.
+    let held = Arc::clone(&second);
+    drop(second);
+    assert!(futures::poll!(released.as_mut()).is_pending());
+    drop(held);
+    // The file is deleted before it is counted out.
+    assert!(!second_path.exists());
+    assert_eq!(live.count(), 0);
+    assert!(futures::poll!(released.as_mut()).is_ready());
+    // With nothing on disk the wait completes at once.
+    live.released().await;
     Ok(())
 }

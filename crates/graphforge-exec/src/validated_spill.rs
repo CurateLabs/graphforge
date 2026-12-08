@@ -24,6 +24,10 @@
 //! round-trips exactly and DataFusion's own reader never sees a frame Arrow
 //! would refuse. A refused frame is a [`CorruptSpillFile`] error.
 //!
+//! Every file the factory creates is also counted until it is deleted
+//! ([`LiveSpillFiles`]), so a query can wait for its spill files to go before
+//! it returns.
+//!
 //! Memory: no allocation is ever sized from an unvalidated length. The reader
 //! holds only the bytes of the current frame that are actually present in the
 //! file (the chunks DataFusion's file stream already reads) plus one
@@ -36,6 +40,7 @@ use std::collections::VecDeque;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 
 use arrow::buffer::{Buffer, MutableBuffer};
@@ -79,38 +84,100 @@ impl CorruptSpillFile {
     }
 }
 
-/// A disk manager builder whose spill files come from `files` and are
-/// validated as they are read back.
+/// The spill files of one query session that exist on disk.
+///
+/// A query's operators can outlive the stream that returned its rows: when a
+/// `LIMIT` is met, the exchange tasks still running its partitions are
+/// aborted, and the runtime drops an aborted task, with the spill files it
+/// holds, only after the query has returned (a nested-loop join's spilled
+/// build side outlived both the query and the instance). The query therefore
+/// waits on [`released`](Self::released) before it returns.
+#[derive(Debug, Default)]
+pub(crate) struct LiveSpillFiles {
+    count: AtomicUsize,
+    deleted: tokio::sync::Notify,
+}
+
+impl LiveSpillFiles {
+    /// Spill files created and not yet deleted.
+    pub(crate) fn count(&self) -> usize {
+        self.count.load(Ordering::Acquire)
+    }
+
+    /// Completes once every spill file created so far has been deleted.
+    pub(crate) async fn released(&self) {
+        loop {
+            let deleted = self.deleted.notified();
+            let mut deleted = std::pin::pin!(deleted);
+            // Registered before the count is read, so a deletion between the
+            // read and the wait still wakes it.
+            deleted.as_mut().enable();
+            if self.count() == 0 {
+                return;
+            }
+            deleted.await;
+        }
+    }
+
+    fn track(self: &Arc<Self>) -> LiveSpillFile {
+        self.count.fetch_add(1, Ordering::AcqRel);
+        LiveSpillFile(Arc::clone(self))
+    }
+}
+
+/// One counted spill file; dropped after the file it counts.
+struct LiveSpillFile(Arc<LiveSpillFiles>);
+
+impl Drop for LiveSpillFile {
+    fn drop(&mut self) {
+        if self.0.count.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.0.deleted.notify_waiters();
+        }
+    }
+}
+
+/// A disk manager builder whose spill files come from `files`, are validated
+/// as they are read back, and are counted in `live` until they are deleted.
 ///
 /// The returned builder carries `files`' temporary-directory cap and merge
 /// fan-in, so DataFusion's runtime reports and applies the same settings; the
 /// cap itself is enforced by `files`' writers.
-pub(crate) fn validated_disk_manager(files: DiskManagerBuilder) -> Result<DiskManagerBuilder> {
+pub(crate) fn validated_disk_manager(
+    files: DiskManagerBuilder,
+    live: Arc<LiveSpillFiles>,
+) -> Result<DiskManagerBuilder> {
     let files = Arc::new(files.build()?);
     let max_temp_directory_size = files.max_temp_directory_size();
     let max_spill_merge_fan_in = files.max_spill_merge_fan_in();
     Ok(DiskManagerBuilder::default()
-        .with_temp_file_factory(Arc::new(ValidatedSpillFiles { files }))
+        .with_temp_file_factory(Arc::new(ValidatedSpillFiles { files, live }))
         .with_max_temp_directory_size(max_temp_directory_size)
         .with_max_spill_merge_fan_in(max_spill_merge_fan_in))
 }
 
-/// Creates spill files through a stock [`DiskManager`] and validates them on read.
+/// Creates spill files through a stock [`DiskManager`], validates them on read
+/// and counts them until they are deleted.
 #[derive(Debug)]
 struct ValidatedSpillFiles {
     files: Arc<DiskManager>,
+    live: Arc<LiveSpillFiles>,
 }
 
 impl TempFileFactory for ValidatedSpillFiles {
     fn create_temp_file(&self, description: &str) -> Result<Arc<dyn SpillFile>> {
+        let file = self.files.create_tmp_file(description)?;
         Ok(Arc::new(ValidatedSpillFile {
-            file: self.files.create_tmp_file(description)?,
+            file,
+            _live: self.live.track(),
         }))
     }
 }
 
 struct ValidatedSpillFile {
+    /// The stock file, which deletes itself when dropped. Fields drop in
+    /// declaration order, so it is gone before `_live` counts it out.
     file: Arc<dyn SpillFile>,
+    _live: LiveSpillFile,
 }
 
 #[async_trait::async_trait]
