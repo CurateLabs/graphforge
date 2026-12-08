@@ -58,6 +58,35 @@ impl ScalarUDFImpl for CypherBoolOp {
     fn return_type(&self, _arg_types: &[DataType]) -> datafusion::error::Result<DataType> {
         Ok(DataType::Boolean)
     }
+
+    /// Rewrite `AND` and `OR` to the native operators when both operands are
+    /// [`total_boolean`], so DataFusion can split, merge and fold the predicate
+    /// (`x > 1 AND x > 3`, `x > 5 AND x < 2`). Over Boolean operands SQL and
+    /// Cypher three-valued `AND`/`OR` agree. The UDF always evaluates both
+    /// operands, while the native operators may skip one and the optimizer may
+    /// drop or move one; with total operands that can neither hide nor expose
+    /// an error. `XOR` has no native operator and stays.
+    fn simplify(
+        &self,
+        args: Vec<DfExpr>,
+        info: &datafusion::logical_expr::simplify::SimplifyContext,
+    ) -> datafusion::error::Result<datafusion::logical_expr::simplify::ExprSimplifyResult> {
+        use datafusion::logical_expr::simplify::ExprSimplifyResult;
+        let native = matches!(self.kind, CypherBoolOpKind::And | CypherBoolOpKind::Or)
+            && matches!(
+                args.as_slice(),
+                [l, r] if total_boolean(l, info) && total_boolean(r, info)
+            );
+        if !native {
+            return Ok(ExprSimplifyResult::Original(args));
+        }
+        let [l, r]: [DfExpr; 2] = args.try_into().expect("matched two operands above");
+        Ok(ExprSimplifyResult::Simplified(match self.kind {
+            CypherBoolOpKind::And => l.and(r),
+            _ => l.or(r),
+        }))
+    }
+
     fn invoke_with_args(
         &self,
         args: ScalarFunctionArgs,
@@ -94,6 +123,65 @@ impl ScalarUDFImpl for CypherBoolOp {
             .into_iter()
             .collect();
         Ok(ColumnarValue::Array(std::sync::Arc::new(out)))
+    }
+}
+
+/// Arrow types on which a native comparison of two operands of that **same**
+/// type orders exactly as [`cypher_compare`] does: integers (compared exactly,
+/// as `i128`), `Utf8` (byte order, which is code point order) and `Boolean`
+/// (`false < true`). Any two values of one of these types are comparable, so
+/// Cypher's cross-type `null` never arises. Floats (a NaN operand compares
+/// `false` in Cypher), `LargeUtf8` and `Utf8View` (which [`cypher_compare`]
+/// does not order), dictionaries, lists, structs (maps, temporals, mixed-type
+/// values) and `Null` are not listed.
+fn natively_ordered(data_type: &DataType) -> bool {
+    matches!(
+        data_type,
+        DataType::Int8
+            | DataType::Int16
+            | DataType::Int32
+            | DataType::Int64
+            | DataType::UInt8
+            | DataType::UInt16
+            | DataType::UInt32
+            | DataType::UInt64
+            | DataType::Utf8
+            | DataType::Boolean
+    )
+}
+
+/// A Boolean expression that yields true, false or null for every row and can
+/// never fail: a Boolean column or literal, a native comparison between two
+/// columns or literals of one [`natively_ordered`] type, a null test of a column
+/// or literal, and `NOT`, `AND` or `OR` over such expressions. Anything else,
+/// such as arithmetic, a cast or any function call, may fail.
+fn total_boolean(
+    expr: &DfExpr,
+    info: &datafusion::logical_expr::simplify::SimplifyContext,
+) -> bool {
+    use datafusion::logical_expr::{BinaryExpr, Operator};
+    let atom = |e: &DfExpr| match e {
+        DfExpr::Column(_) | DfExpr::Literal(..) => info.get_data_type(e).ok(),
+        _ => None,
+    };
+    match expr {
+        DfExpr::Column(_) | DfExpr::Literal(..) => atom(expr) == Some(DataType::Boolean),
+        DfExpr::BinaryExpr(BinaryExpr { left, op, right }) => match op {
+            Operator::And | Operator::Or => total_boolean(left, info) && total_boolean(right, info),
+            Operator::Eq
+            | Operator::NotEq
+            | Operator::Lt
+            | Operator::LtEq
+            | Operator::Gt
+            | Operator::GtEq => {
+                let left = atom(left);
+                left.as_ref().is_some_and(natively_ordered) && left == atom(right)
+            }
+            _ => false,
+        },
+        DfExpr::Not(inner) => total_boolean(inner, info),
+        DfExpr::IsNull(inner) | DfExpr::IsNotNull(inner) => atom(inner).is_some(),
+        _ => false,
     }
 }
 
@@ -157,6 +245,42 @@ impl ScalarUDFImpl for CypherCmpPred {
     fn return_type(&self, _arg_types: &[DataType]) -> datafusion::error::Result<DataType> {
         Ok(DataType::Boolean)
     }
+
+    /// Rewrite to the native comparison when both operands are statically of
+    /// one [`natively_ordered`] type, where SQL and Cypher ordering agree and a
+    /// null operand gives null either way. DataFusion can then merge ranges and
+    /// fold contradictions (`x > 5 AND x < 2` is `false`). Every other operand
+    /// pair keeps the Cypher comparison: differing or unresolved types (a
+    /// `$param`, a `null` literal), floats, strings other than `Utf8`, lists,
+    /// maps, temporals and mixed-type values.
+    fn simplify(
+        &self,
+        args: Vec<DfExpr>,
+        info: &datafusion::logical_expr::simplify::SimplifyContext,
+    ) -> datafusion::error::Result<datafusion::logical_expr::simplify::ExprSimplifyResult> {
+        use datafusion::logical_expr::simplify::ExprSimplifyResult;
+        let code = match args.as_slice() {
+            [
+                l,
+                r,
+                DfExpr::Literal(ScalarValue::Int8(Some(code @ 0..=3)), _),
+            ] if !matches!(l, DfExpr::Placeholder(_)) && !matches!(r, DfExpr::Placeholder(_)) => {
+                match (info.get_data_type(l), info.get_data_type(r)) {
+                    (Ok(lt), Ok(rt)) if lt == rt && natively_ordered(&lt) => *code,
+                    _ => return Ok(ExprSimplifyResult::Original(args)),
+                }
+            }
+            _ => return Ok(ExprSimplifyResult::Original(args)),
+        };
+        let [l, r, _]: [DfExpr; 3] = args.try_into().expect("matched three arguments above");
+        Ok(ExprSimplifyResult::Simplified(match code {
+            0 => l.lt(r),
+            1 => l.lt_eq(r),
+            2 => l.gt(r),
+            _ => l.gt_eq(r),
+        }))
+    }
+
     fn invoke_with_args(
         &self,
         args: ScalarFunctionArgs,
@@ -1525,6 +1649,278 @@ mod tests {
         assert_eq!(
             cypher_compare_pred(&S::UInt64(Some(1)), &S::Int64(Some(2)), 0),
             Some(true)
+        );
+    }
+
+    /// Sample values of each [`natively_ordered`] type, with its extremes and null.
+    fn natively_ordered_samples() -> Vec<Vec<ScalarValue>> {
+        use datafusion::scalar::ScalarValue as S;
+        vec![
+            vec![
+                S::Int8(Some(i8::MIN)),
+                S::Int8(Some(-1)),
+                S::Int8(Some(0)),
+                S::Int8(Some(i8::MAX)),
+                S::Int8(None),
+            ],
+            vec![
+                S::Int16(Some(i16::MIN)),
+                S::Int16(Some(0)),
+                S::Int16(Some(i16::MAX)),
+                S::Int16(None),
+            ],
+            vec![
+                S::Int32(Some(i32::MIN)),
+                S::Int32(Some(0)),
+                S::Int32(Some(i32::MAX)),
+                S::Int32(None),
+            ],
+            vec![
+                S::Int64(Some(i64::MIN)),
+                S::Int64(Some(-1)),
+                S::Int64(Some(0)),
+                S::Int64(Some(1 << 53)),
+                S::Int64(Some((1 << 53) + 1)),
+                S::Int64(Some(i64::MAX - 1)),
+                S::Int64(Some(i64::MAX)),
+                S::Int64(None),
+            ],
+            vec![S::UInt8(Some(0)), S::UInt8(Some(u8::MAX)), S::UInt8(None)],
+            vec![
+                S::UInt16(Some(0)),
+                S::UInt16(Some(u16::MAX)),
+                S::UInt16(None),
+            ],
+            vec![
+                S::UInt32(Some(0)),
+                S::UInt32(Some(u32::MAX)),
+                S::UInt32(None),
+            ],
+            vec![
+                S::UInt64(Some(0)),
+                S::UInt64(Some(u64::MAX - 1)),
+                S::UInt64(Some(u64::MAX)),
+                S::UInt64(None),
+            ],
+            ["", "B", "a", "ab", "b", "é", "\u{1F600}", "\u{FFFF}"]
+                .into_iter()
+                .map(|s| S::Utf8(Some(s.to_owned())))
+                .chain([S::Utf8(None)])
+                .collect(),
+            vec![
+                S::Boolean(Some(false)),
+                S::Boolean(Some(true)),
+                S::Boolean(None),
+            ],
+        ]
+    }
+
+    /// For every pair of values of one natively ordered type, Arrow's native
+    /// comparison kernels give exactly the Cypher comparison, null included.
+    #[test]
+    fn natively_ordered_types_compare_natively_as_cypher() {
+        use datafusion::arrow::array::{Array, Datum, Scalar};
+        use datafusion::arrow::compute::kernels::cmp::{gt, gt_eq, lt, lt_eq};
+        type Kernel = fn(
+            &dyn Datum,
+            &dyn Datum,
+        ) -> Result<
+            datafusion::arrow::array::BooleanArray,
+            datafusion::arrow::error::ArrowError,
+        >;
+        let kernels: [(i8, Kernel); 4] = [(0, lt), (1, lt_eq), (2, gt), (3, gt_eq)];
+        for samples in natively_ordered_samples() {
+            assert!(natively_ordered(&samples[0].data_type()));
+            for l in &samples {
+                for r in &samples {
+                    for (code, kernel) in kernels {
+                        let native = kernel(
+                            &Scalar::new(l.to_array().unwrap()),
+                            &Scalar::new(r.to_array().unwrap()),
+                        )
+                        .unwrap();
+                        let native = (!native.is_null(0)).then(|| native.value(0));
+                        assert_eq!(
+                            native,
+                            cypher_compare_pred(l, r, code),
+                            "{l:?} op {code} {r:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn simplify_context(
+        fields: &[(&str, DataType)],
+    ) -> datafusion::logical_expr::simplify::SimplifyContext {
+        use datafusion::arrow::datatypes::{Field, Schema};
+        let schema = Schema::new(
+            fields
+                .iter()
+                .map(|(name, ty)| Field::new(*name, ty.clone(), true))
+                .collect::<Vec<_>>(),
+        );
+        datafusion::logical_expr::simplify::SimplifyContext::builder()
+            .with_schema(Arc::new(
+                datafusion::common::DFSchema::try_from(schema).unwrap(),
+            ))
+            .build()
+    }
+
+    fn simplified(
+        udf: &ScalarUDF,
+        args: Vec<DfExpr>,
+        info: &datafusion::logical_expr::simplify::SimplifyContext,
+    ) -> Option<DfExpr> {
+        use datafusion::logical_expr::simplify::ExprSimplifyResult;
+        match udf.inner().simplify(args, info).unwrap() {
+            ExprSimplifyResult::Simplified(expr) => Some(expr),
+            ExprSimplifyResult::Original(_) => None,
+        }
+    }
+
+    #[test]
+    fn comparison_lowers_natively_only_for_one_natively_ordered_type() {
+        use datafusion::logical_expr::{col, lit};
+        let types = [
+            ("i64", DataType::Int64),
+            ("i32", DataType::Int32),
+            ("u64", DataType::UInt64),
+            ("utf8", DataType::Utf8),
+            ("large_utf8", DataType::LargeUtf8),
+            ("utf8_view", DataType::Utf8View),
+            ("bool", DataType::Boolean),
+            ("f64", DataType::Float64),
+            ("f32", DataType::Float32),
+            ("date", DataType::Date32),
+            ("list", DataType::new_list(DataType::Int64, true)),
+            (
+                "dictionary",
+                DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+            ),
+            ("null", DataType::Null),
+        ];
+        let info = simplify_context(&types);
+        let cmp = |l: DfExpr, r: DfExpr, code: i8| {
+            simplified(&CYPHER_CMP_PRED, vec![l, r, lit(code)], &info)
+        };
+        for (name, ty) in &types {
+            let native = natively_ordered(ty);
+            assert_eq!(cmp(col(*name), col(*name), 0).is_some(), native, "{name}");
+        }
+        assert_eq!(
+            cmp(col("i64"), lit(5_i64), 0),
+            Some(col("i64").lt(lit(5_i64)))
+        );
+        assert_eq!(
+            cmp(col("i64"), lit(5_i64), 1),
+            Some(col("i64").lt_eq(lit(5_i64)))
+        );
+        assert_eq!(
+            cmp(col("i64"), lit(5_i64), 2),
+            Some(col("i64").gt(lit(5_i64)))
+        );
+        assert_eq!(
+            cmp(col("i64"), lit(5_i64), 3),
+            Some(col("i64").gt_eq(lit(5_i64)))
+        );
+        assert_eq!(
+            cmp(col("utf8"), lit("a"), 2),
+            Some(col("utf8").gt(lit("a")))
+        );
+        // Differing types, even two integer widths, keep the Cypher comparison.
+        assert_eq!(cmp(col("i64"), col("i32"), 0), None);
+        assert_eq!(cmp(col("i64"), col("u64"), 0), None);
+        assert_eq!(cmp(col("i64"), lit("a"), 0), None);
+        assert_eq!(cmp(col("i64"), lit(1.5_f64), 0), None);
+        // An untyped null literal and a parameter have no static type.
+        assert_eq!(cmp(col("i64"), lit(ScalarValue::Null), 0), None);
+        assert_eq!(
+            cmp(
+                col("i64"),
+                DfExpr::Placeholder(datafusion::logical_expr::expr::Placeholder::new_with_field(
+                    "$1".into(),
+                    None
+                )),
+                0
+            ),
+            None
+        );
+        // Only a literal opcode the UDF defines is rewritten.
+        assert_eq!(cmp(col("i64"), lit(5_i64), 4), None);
+        assert_eq!(
+            simplified(
+                &CYPHER_CMP_PRED,
+                vec![col("i64"), lit(5_i64), lit(2_i64)],
+                &info
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn and_or_lower_natively_only_over_total_boolean_operands() {
+        use datafusion::logical_expr::{col, lit};
+        let info = simplify_context(&[
+            ("i64", DataType::Int64),
+            ("f64", DataType::Float64),
+            ("bool", DataType::Boolean),
+            ("utf8", DataType::Utf8),
+        ]);
+        let range = col("i64").gt(lit(1_i64));
+        let total = [
+            range.clone(),
+            col("bool"),
+            lit(true),
+            lit(ScalarValue::Boolean(None)),
+            col("utf8").lt_eq(lit("a")),
+            col("i64").is_null(),
+            datafusion::logical_expr::not(range.clone()),
+            range.clone().and(col("bool")).or(col("i64").eq(lit(3_i64))),
+        ];
+        let partial = [
+            // Arithmetic can fail.
+            (col("i64") / lit(0_i64)).gt(lit(1_i64)),
+            // A function call, including a Cypher comparison, is not proven total.
+            CYPHER_CMP_PRED.call(vec![col("f64"), lit(1.0_f64), lit(2_i8)]),
+            CYPHER_AND.call(vec![range.clone(), col("bool")]),
+            // Not Boolean.
+            col("i64"),
+            lit(ScalarValue::Null),
+            // Comparisons between differing types, or non-atomic operands.
+            col("i64").gt(lit(1_i32)),
+            (col("i64") + lit(1_i64)).gt(lit(1_i64)),
+        ];
+        for (udf, native) in [
+            (&*CYPHER_AND, DfExpr::and as fn(DfExpr, DfExpr) -> DfExpr),
+            (&*CYPHER_OR, DfExpr::or),
+        ] {
+            for operand in &total {
+                assert_eq!(
+                    simplified(udf, vec![range.clone(), operand.clone()], &info),
+                    Some(native(range.clone(), operand.clone())),
+                    "{} {operand}",
+                    udf.name()
+                );
+            }
+            for operand in &partial {
+                for args in [
+                    vec![range.clone(), operand.clone()],
+                    vec![operand.clone(), range.clone()],
+                ] {
+                    assert_eq!(
+                        simplified(udf, args, &info),
+                        None,
+                        "{} {operand}",
+                        udf.name()
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            simplified(&CYPHER_XOR, vec![range.clone(), col("bool")], &info),
+            None
         );
     }
 

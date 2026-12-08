@@ -84,7 +84,10 @@ pub(crate) fn total_predicate(expr: &Expr, schema: &DFSchema) -> bool {
             left.as_ref().is_some_and(primitive) && left == atom_type(&binary.right, schema)
         }
         Expr::IsNull(value) | Expr::IsNotNull(value) => atom_type(value, schema).is_some(),
-        Expr::BinaryExpr(binary) if binary.op == Operator::And => {
+        // A Cypher `AND`/`OR` over total Boolean operands lowers to the native
+        // operator, which evaluates or skips its operands and fails only
+        // through them.
+        Expr::BinaryExpr(binary) if matches!(binary.op, Operator::And | Operator::Or) => {
             total_predicate(&binary.left, schema) && total_predicate(&binary.right, schema)
         }
         Expr::ScalarFunction(function) if crate::expr::is_comparison_predicate(function) => {
@@ -711,6 +714,19 @@ mod tests {
             lit(1_i64),
         );
         assert!(!total_predicate(&wrong, &schema));
+    }
+
+    #[test]
+    fn native_disjunction_is_total_only_through_total_operands() {
+        let schema = labelled();
+        let failing = (column("var_0") / lit(0_i64)).gt(lit(0_i64));
+        assert!(total_predicate(&has_label(1).or(has_label(2)), &schema));
+        assert!(total_predicate(
+            &has_label(1).or(has_label(2).and(has_label(3))),
+            &schema
+        ));
+        assert!(!total_predicate(&has_label(1).or(failing.clone()), &schema));
+        assert!(!total_predicate(&failing.or(has_label(1)), &schema));
     }
 
     fn var_len() -> VarLenExpandNode {
