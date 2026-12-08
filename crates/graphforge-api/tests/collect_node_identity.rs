@@ -600,26 +600,50 @@ fn returning_the_list_keeps_the_whole_nodes() {
 }
 
 #[test]
-fn forwarding_the_list_through_with_keeps_the_whole_nodes() {
+fn forwarding_the_list_through_with_to_identity_uses_narrows_it() {
     let graph = forums();
-    assert_whole_with(
+    assert_members_pair(
         &graph,
-        "WITH f, ps AS qs RETURN f.id AS f, size(qs) AS n",
+        "WITH f, ps AS qs RETURN f.id AS f, size(qs) AS n ORDER BY f",
         &[&["10", "4"], &["11", "1"]],
     );
 }
 
 #[test]
-fn a_list_forwarded_next_to_a_renamed_node_keeps_the_whole_nodes() {
+fn a_list_forwarded_next_to_a_renamed_node_narrows_it() {
     let graph = forums();
-    // `ps` crosses the WITH, which is a read of the list: the membership test
-    // after it cannot be proved to be the only use, so the nodes stay whole.
-    assert_whole_with(
+    // `ps` crosses the WITH unchanged and its only use after it is a node
+    // membership test, so the identities answer it as the nodes do.
+    assert_members_pair(
         &graph,
         "MATCH (q:Person) WITH f, ps, q AS x WHERE x IN ps \
-         RETURN f.id AS f, x.id AS x",
+         RETURN f.id AS f, x.id AS x ORDER BY f, x",
         &[&["10", "1"], &["10", "2"], &["10", "3"], &["11", "3"]],
     );
+}
+
+/// `WITH DISTINCT` compares the forwarded lists whole: identity lists are
+/// equal exactly when the node lists are.
+#[test]
+fn a_list_forwarded_by_with_distinct_narrows_it() {
+    let graph = forums();
+    assert_members_pair(
+        &graph,
+        "MATCH (q:Person) WITH DISTINCT ps, q WHERE q IN ps \
+         RETURN q.id AS q, count(*) AS n ORDER BY q",
+        &[&["1", "1"], &["2", "1"], &["3", "2"]],
+    );
+}
+
+#[test]
+fn returning_a_forwarded_list_keeps_the_whole_nodes() {
+    let graph = forums();
+    let query = format!("{MEMBERS} WHERE size(ps) > 0 WITH f, ps AS qs RETURN f.id AS f, qs");
+    assert_whole_collect(&graph, &query);
+    let mut got = rows(&graph, &query);
+    got.sort();
+    assert_eq!(got.len(), 2);
+    assert!(got[0][1].contains("Person"), "{}", got[0][1]);
 }
 
 #[test]

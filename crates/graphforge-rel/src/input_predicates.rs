@@ -115,6 +115,11 @@ pub(crate) fn total_predicate(expr: &Expr, schema: &DFSchema) -> bool {
                     .iter()
                     .all(|operand| crate::expr::is_total_date_value(operand, schema))
         }
+        // `forum IN topForums` over a collected list: membership never fails
+        // on untagged operands.
+        Expr::ScalarFunction(function) if crate::expr::is_total_membership(function, schema) => {
+            true
+        }
         // A label test is `array_has(<node>.type_ids, <type id>)`: it yields
         // true, false or NULL for every row and cannot fail, so a disjunction
         // of such tests is as total as its operands. `OR` evaluates both
@@ -155,6 +160,23 @@ fn label_membership(
         }
 }
 
+/// Whether `column`, read by a filter over an expansion, names a field of the
+/// expansion's `input`, which the expansion passes through unchanged.
+///
+/// A qualified reference names its field exactly. An unqualified one, such as
+/// a `WITH` alias (`WHERE forum IN topForums`), must name an unqualified field
+/// of the input: a schema never holds an unqualified field beside a qualified
+/// one of the same name, and the fields an expansion adds are all qualified,
+/// so the reference names that input field above the expansion too.
+fn reads_input_field(column: &datafusion::common::Column, input: &DFSchema) -> bool {
+    match column.relation {
+        Some(_) => input.has_column(column),
+        None => input
+            .iter()
+            .any(|(qualifier, field)| qualifier.is_none() && *field.name() == column.name),
+    }
+}
+
 /// Move the total conjuncts of the filter `plan` that read only `input`'s
 /// columns onto `input`, and rebuild the expansion over that filtered input with
 /// `rebuild`. The remaining conjuncts stay in a filter above the expansion.
@@ -186,7 +208,7 @@ fn push_input_predicates(
                 && !columns.is_empty()
                 && columns
                     .iter()
-                    .all(|column| column.relation.is_some() && input.schema().has_column(column))
+                    .all(|column| reads_input_field(column, input.schema()))
         });
     let Some(predicate) = conjunction(push) else {
         return Ok(Transformed::no(plan));
@@ -549,6 +571,93 @@ mod tests {
             )
             .transformed
         );
+    }
+
+    /// An expansion over rows that carry a collected list under the bare
+    /// alias `ids` (a `WITH` alias is unqualified).
+    fn expanded_with_collected_list() -> LogicalPlan {
+        let list = DataType::List(Arc::new(Field::new("item", DataType::Int64, true)));
+        let schema = DFSchema::new_with_metadata(
+            vec![
+                (
+                    Some(TableReference::bare("var_0")),
+                    Arc::new(Field::new("score", DataType::Int64, true)),
+                ),
+                (None, Arc::new(Field::new("ids", list, true))),
+            ],
+            datafusion::arrow::datatypes::Metadata::new(),
+        )
+        .unwrap();
+        let input = LogicalPlan::EmptyRelation(EmptyRelation {
+            produce_one_row: false,
+            schema: Arc::new(schema),
+        });
+        LogicalPlan::Extension(Extension {
+            node: Arc::new(ExpandNode::new(
+                Arc::new(input),
+                "*",
+                0,
+                1,
+                2,
+                Direction::Out,
+                None,
+                vec![Arc::new(Field::new("edge_id", DataType::UInt64, false))],
+                vec![],
+                vec![Arc::new(Field::new("score", DataType::Int64, true))],
+            )),
+        })
+    }
+
+    fn rewrite_over(plan: LogicalPlan, predicate: Expr) -> Transformed<LogicalPlan> {
+        FixedExpandInputPredicates
+            .rewrite(
+                LogicalPlan::Filter(Filter::try_new(predicate, Arc::new(plan)).unwrap()),
+                &OptimizerContext::new(),
+            )
+            .unwrap()
+    }
+
+    /// `topForum IN topForums` on the source of the hop: membership never
+    /// fails on untagged operands, so the whole filter moves before the
+    /// expansion, and the destination's label test stays above it.
+    #[test]
+    fn source_membership_in_a_collected_list_precedes_expansion() {
+        let membership = crate::expr::cypher_in(column("var_0"), col("ids"));
+        let result = rewrite_over(
+            expanded_with_collected_list(),
+            membership.clone().and(column("var_1").gt(lit(2_i64))),
+        );
+        assert!(result.transformed);
+        let LogicalPlan::Filter(residual) = result.data else {
+            panic!("destination predicate must remain");
+        };
+        assert_eq!(residual.predicate, column("var_1").gt(lit(2_i64)));
+        let LogicalPlan::Extension(extension) = residual.input.as_ref() else {
+            panic!();
+        };
+        let expand = extension
+            .node
+            .as_any()
+            .downcast_ref::<ExpandNode>()
+            .unwrap();
+        let LogicalPlan::Filter(input) = expand.input.as_ref() else {
+            panic!("membership must precede expansion");
+        };
+        assert_eq!(input.predicate, membership);
+    }
+
+    #[test]
+    fn destination_membership_stays_after_expansion() {
+        let destination = crate::expr::cypher_in(column("var_1"), col("ids"));
+        assert!(!rewrite_over(expanded_with_collected_list(), destination).transformed);
+    }
+
+    /// An operand membership may fail on (an expression, not a column or
+    /// literal) keeps the whole filter above the expansion.
+    #[test]
+    fn membership_over_a_computed_operand_stays_after_expansion() {
+        let membership = crate::expr::cypher_in(column("var_0") / lit(0_i64), col("ids"));
+        assert!(!rewrite_over(expanded_with_collected_list(), membership).transformed);
     }
 
     /// An expansion whose relationship (variable 2) stores a `weight` property
