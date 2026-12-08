@@ -559,6 +559,32 @@ pub(crate) struct SessionRuntime {
     pub(crate) spill_files: Arc<crate::validated_spill::LiveSpillFiles>,
 }
 
+/// The DataFusion options every GraphForge session runs with.
+fn set_execution_options(config: &mut datafusion::prelude::SessionConfig) {
+    // Authenticated overlay scans publish sound physical-row upper bounds.
+    // Let DataFusion use those estimates so a small one-partition source is
+    // not eagerly repartitioned merely because newest-wins makes its exact
+    // logical cardinality unavailable without executing the scan.
+    config
+        .options_mut()
+        .execution
+        .use_row_number_estimates_to_optimize_partitioning = true;
+    // A hash join collects its build side into one batch only while that
+    // side is estimated at no more than 1 MiB; a larger build stays
+    // partitioned, so no partition concatenates it whole and a LEFT
+    // enrichment keeps the partitioned shape its frontier pruning needs.
+    // DataFusion 56 defaults to 4 MiB (#2355).
+    config
+        .options_mut()
+        .optimizer
+        .hash_join_single_partition_threshold = 1024 * 1024;
+    // Sorts, aggregates, repartitions and sort-merge and nested-loop
+    // joins write their spill files as LZ4-frame compressed Arrow IPC
+    // instead of DataFusion's uncompressed default. The query's spill cap
+    // counts the compressed bytes on disk (#2372).
+    config.options_mut().execution.spill_compression = SpillCompression::Lz4Frame;
+}
+
 fn size_sort_merge_reservation(
     config: &mut datafusion::prelude::SessionConfig,
     memory_budget: usize,
@@ -963,28 +989,7 @@ impl ExecutionSession {
         if identity.session.is_some() || identity.required {
             config = config.with_extension(Arc::new(OrdinalIdentityResolverExt(identity.session)));
         }
-        // Authenticated overlay scans publish sound physical-row upper bounds.
-        // Let DataFusion use those estimates so a small one-partition source is
-        // not eagerly repartitioned merely because newest-wins makes its exact
-        // logical cardinality unavailable without executing the scan.
-        config
-            .options_mut()
-            .execution
-            .use_row_number_estimates_to_optimize_partitioning = true;
-        // A hash join collects its build side into one batch only while that
-        // side is estimated at no more than 1 MiB; a larger build stays
-        // partitioned, so no partition concatenates it whole and a LEFT
-        // enrichment keeps the partitioned shape its frontier pruning needs.
-        // DataFusion 56 defaults to 4 MiB (#2355).
-        config
-            .options_mut()
-            .optimizer
-            .hash_join_single_partition_threshold = 1024 * 1024;
-        // Sorts, aggregates, repartitions and sort-merge and nested-loop
-        // joins write their spill files as LZ4-frame compressed Arrow IPC
-        // instead of DataFusion's uncompressed default. The query's spill cap
-        // counts the compressed bytes on disk (#2372).
-        config.options_mut().execution.spill_compression = SpillCompression::Lz4Frame;
+        set_execution_options(&mut config);
 
         let memory_budget = usize::try_from(resources.memory_budget_bytes).unwrap_or(usize::MAX);
         size_sort_merge_reservation(&mut config, memory_budget, resources.target_partitions);
