@@ -14,6 +14,7 @@ use arrow::array::{
 };
 use arrow::compute::{concat_batches, sort_to_indices, take_record_batch};
 use arrow::datatypes::{DataType, Field, Fields, Int8Type, Int64Type, Schema, TimeUnit};
+use arrow::ipc::{CompressionType, MessageHeader};
 use arrow::record_batch::RecordBatch;
 use datafusion::datasource::MemTable;
 use futures::StreamExt;
@@ -59,35 +60,88 @@ fn session_over(
     (session, dir)
 }
 
-/// The files under `dir`, at any depth.
+/// The number of files under `dir`, at any depth.
 fn files_under(dir: &Path) -> usize {
-    std::fs::read_dir(dir)
-        .unwrap()
-        .map(|entry| {
-            let entry = entry.unwrap();
-            if entry.file_type().unwrap().is_dir() {
-                files_under(&entry.path())
-            } else {
-                1
-            }
-        })
-        .sum()
+    paths_under(dir).len()
 }
 
-/// The spill metrics of every operator in `plan`: files written and rows
-/// written.
-fn spills(plan: &Arc<dyn ExecutionPlan>) -> (usize, usize) {
+/// What the operators of one plan wrote to spill files.
+struct Spilled {
+    files: usize,
+    rows: usize,
+    /// Bytes written to spill files, as stored on disk.
+    bytes: usize,
+}
+
+/// The spill metrics of every operator in `plan`.
+fn spills(plan: &Arc<dyn ExecutionPlan>) -> Spilled {
     let metrics = plan.metrics().unwrap_or_default();
-    let own = (
-        metrics.spill_count().unwrap_or(0),
-        metrics.spilled_rows().unwrap_or(0),
-    );
+    let own = Spilled {
+        files: metrics.spill_count().unwrap_or(0),
+        rows: metrics.spilled_rows().unwrap_or(0),
+        bytes: metrics.spilled_bytes().unwrap_or(0),
+    };
     plan.children()
         .into_iter()
         .map(spills)
-        .fold(own, |(files, rows), (more_files, more_rows)| {
-            (files + more_files, rows + more_rows)
+        .fold(own, |total, child| Spilled {
+            files: total.files + child.files,
+            rows: total.rows + child.rows,
+            bytes: total.bytes + child.bytes,
         })
+}
+
+/// The compression codec of every complete record-batch frame in the Arrow
+/// IPC stream file at `path`. A file still being written ends in a partial
+/// frame, which is not read.
+fn record_batch_codecs(path: &Path) -> Vec<Option<CompressionType>> {
+    let bytes = std::fs::read(path).unwrap();
+    let mut codecs = Vec::new();
+    let mut position = 0;
+    while let Some(marker) = bytes.get(position..position + 4) {
+        assert_eq!(
+            marker,
+            [0xff; 4],
+            "{}: IPC continuation marker",
+            path.display()
+        );
+        let Some(length) = bytes.get(position + 4..position + 8) else {
+            break;
+        };
+        let length = usize::try_from(i32::from_le_bytes(length.try_into().unwrap())).unwrap();
+        if length == 0 {
+            break;
+        }
+        position += 8;
+        let Some(metadata) = bytes.get(position..position + length) else {
+            break;
+        };
+        let message = arrow::ipc::root_as_message(metadata).unwrap();
+        position += length + usize::try_from(message.bodyLength()).unwrap();
+        if position > bytes.len() {
+            break;
+        }
+        if message.header_type() == MessageHeader::RecordBatch {
+            let record = message.header_as_record_batch().unwrap();
+            codecs.push(record.compression().map(|compression| compression.codec()));
+        }
+    }
+    codecs
+}
+
+/// The paths of the files under `dir`, at any depth.
+fn paths_under(dir: &Path) -> Vec<PathBuf> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .flat_map(|entry| {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_dir() {
+                paths_under(&entry.path())
+            } else {
+                vec![entry.path()]
+            }
+        })
+        .collect()
 }
 
 /// What a query did under one budget.
@@ -96,6 +150,8 @@ struct Run {
     rows: RecordBatch,
     spill_files: usize,
     spilled_rows: usize,
+    /// Bytes written to spill files, as stored on disk.
+    spilled_bytes: usize,
     /// The query pool's high-water mark.
     peak: usize,
     /// Files left in the spill directory once the query has finished.
@@ -105,8 +161,18 @@ struct Run {
 }
 
 async fn run(table: &[RecordBatch], sql: &str, budget: u64) -> Run {
+    run_capped(table, sql, budget, None).await
+}
+
+/// Runs `sql` under `budget` with its spill files capped at `spill_max_bytes`.
+async fn run_capped(
+    table: &[RecordBatch],
+    sql: &str,
+    budget: u64,
+    spill_max_bytes: Option<u64>,
+) -> Run {
     let spill = TempDir::new().unwrap();
-    let (session, _dir) = session_over(table, budget, &spill, None);
+    let (session, _dir) = session_over(table, budget, &spill, spill_max_bytes);
     let plan = session
         .ctx
         .sql(sql)
@@ -118,13 +184,18 @@ async fn run(table: &[RecordBatch], sql: &str, budget: u64) -> Run {
     let batches = datafusion::physical_plan::collect(Arc::clone(&plan), session.ctx.task_ctx())
         .await
         .unwrap_or_else(|error| panic!("{sql} under {budget} bytes: {error}"));
-    let (spill_files, spilled_rows) = spills(&plan);
+    let Spilled {
+        files: spill_files,
+        rows: spilled_rows,
+        bytes: spilled_bytes,
+    } = spills(&plan);
     let schema = plan.schema();
     drop(plan);
     Run {
         rows: concat_batches(&schema, &batches).unwrap(),
         spill_files,
         spilled_rows,
+        spilled_bytes,
         peak: session.memory_peak.load(Ordering::Relaxed),
         left_behind: files_under(spill.path()),
         left_reserved: session.ctx.runtime_env().memory_pool.reserved(),
@@ -192,6 +263,45 @@ fn keyed_rows() -> Vec<RecordBatch> {
                     )),
                     Arc::new(Int64Array::from(keys)),
                     Arc::new(StringArray::from(vec![pad.as_str(); BATCH as usize])),
+                ],
+            )
+            .unwrap()
+        })
+        .collect()
+}
+
+/// [`keyed_rows`] with a 100-byte payload of pseudo-random bytes in place of
+/// the repeated character, so the compressed spill files are about as large
+/// as the rows themselves.
+fn incompressible_keyed_rows() -> Vec<RecordBatch> {
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut random_bytes = || {
+        (0..100)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state.to_le_bytes()[0]
+            })
+            .collect::<Vec<u8>>()
+    };
+    keyed_rows()
+        .into_iter()
+        .map(|batch| {
+            let schema = Arc::new(Schema::new(vec![
+                batch.schema().field(0).clone(),
+                batch.schema().field(1).clone(),
+                Field::new("pad", DataType::Binary, false),
+            ]));
+            let pads = (0..batch.num_rows())
+                .map(|_| random_bytes())
+                .collect::<Vec<_>>();
+            RecordBatch::try_new(
+                schema,
+                vec![
+                    Arc::clone(batch.column(0)),
+                    Arc::clone(batch.column(1)),
+                    Arc::new(arrow::array::BinaryArray::from_iter_values(pads)),
                 ],
             )
             .unwrap()
@@ -439,6 +549,98 @@ async fn a_spilling_sort_returns_nested_view_and_dictionary_columns_exactly() {
     .await;
 }
 
+/// The sort's spill files are Arrow IPC streams whose every record batch is
+/// LZ4-frame compressed, read from the files on disk while the merge reads
+/// them back.
+#[tokio::test]
+async fn a_sorts_spill_files_hold_lz4_frame_compressed_record_batches() {
+    let table = keyed_rows();
+    let spill = TempDir::new().unwrap();
+    let (session, _dir) = session_over(&table, 4 * MIB, &spill, None);
+    let plan = session
+        .ctx
+        .sql("SELECT k, j, pad FROM t ORDER BY k, j")
+        .await
+        .unwrap()
+        .create_physical_plan()
+        .await
+        .unwrap();
+    let mut stream =
+        datafusion::physical_plan::execute_stream(Arc::clone(&plan), session.ctx.task_ctx())
+            .unwrap();
+    stream
+        .next()
+        .await
+        .expect("the sort emits rows")
+        .expect("the first merged batch");
+    let codecs = paths_under(spill.path())
+        .iter()
+        .flat_map(|path| record_batch_codecs(path))
+        .collect::<Vec<_>>();
+    assert!(
+        !codecs.is_empty(),
+        "the merge reads spill files while it emits"
+    );
+    assert!(
+        codecs
+            .iter()
+            .all(|codec| *codec == Some(CompressionType::LZ4_FRAME)),
+        "every spilled record batch is LZ4-frame compressed: {codecs:?}"
+    );
+    drop(stream);
+    drop(plan);
+    assert_eq!(
+        files_under(spill.path()),
+        0,
+        "spill files outlived the query"
+    );
+}
+
+/// The spill cap counts the compressed bytes on disk. Rows whose payload
+/// compresses keep their spill files under 8 MiB and return the large-budget
+/// rows; the same rows with an incompressible payload of the same size outgrow
+/// it (see [`a_sort_refused_by_its_spill_cap_releases_its_memory_and_spill_files`]).
+#[tokio::test]
+async fn a_sort_whose_compressed_spill_fits_its_cap_returns_the_large_budget_rows() {
+    const CAP: u64 = 8 * MIB;
+    /// Bytes of every row's `k`, `j` and `pad` values, before compression.
+    const ROW_VALUE_BYTES: usize = 10 + 8 + 100;
+    let table = keyed_rows();
+    let sql = "SELECT k, j, pad FROM t ORDER BY k, j";
+    let large = run(&table, sql, LARGE_BUDGET).await;
+    let capped = run_capped(&table, sql, 4 * MIB, Some(CAP)).await;
+    assert!(capped.spill_files > 0, "the capped sort spills");
+    assert!(
+        capped.spilled_bytes < capped.spilled_rows * ROW_VALUE_BYTES / 2,
+        "the spill files are compressed: {} bytes for {} rows of {ROW_VALUE_BYTES} value bytes",
+        capped.spilled_bytes,
+        capped.spilled_rows
+    );
+    assert!(
+        capped.rows == large.rows,
+        "rows differ from the large budget"
+    );
+    assert_eq!(capped.left_behind, 0);
+    assert_eq!(capped.left_reserved, 0);
+
+    let spill = TempDir::new().unwrap();
+    let (session, _dir) = session_over(&incompressible_keyed_rows(), 4 * MIB, &spill, Some(CAP));
+    let error = session
+        .ctx
+        .sql(sql)
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .expect_err("the same rows with an incompressible payload outgrow the cap");
+    assert!(
+        error
+            .to_string()
+            .contains("exceeded the allowable limit of 8.0 MB"),
+        "{error}"
+    );
+}
+
 /// A query dropped after its sort has spilled and begun to merge releases
 /// every reservation and removes every spill file when it is dropped.
 #[tokio::test]
@@ -488,9 +690,10 @@ async fn a_query_dropped_while_its_sort_merges_releases_its_memory_and_spill_fil
 
 /// A sort refused by its spill cap after it has written spill files fails with
 /// the cap's refusal, and releases every reservation and spill file it held.
+/// Its payload does not compress, so its spill files outgrow the cap.
 #[tokio::test]
 async fn a_sort_refused_by_its_spill_cap_releases_its_memory_and_spill_files() {
-    let table = keyed_rows();
+    let table = incompressible_keyed_rows();
     let spill = TempDir::new().unwrap();
     let (session, _dir) = session_over(&table, 4 * MIB, &spill, Some(8 * MIB));
     let plan = session
@@ -511,7 +714,7 @@ async fn a_sort_refused_by_its_spill_cap_releases_its_memory_and_spill_files() {
         "{error}"
     );
     assert!(
-        spills(&plan).0 > 0,
+        spills(&plan).files > 0,
         "the cap is reached after the sort has written spill files"
     );
     drop(plan);
