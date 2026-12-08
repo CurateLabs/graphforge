@@ -899,10 +899,11 @@ fn row_groups_list(
     cancellation: Option<&CancellationToken>,
 ) -> Result<(), GfError> {
     let (schema_offset, schema_elements) = schema_source.ok_or_else(malformed)?;
+    // Parquet 60.2 accepts up to `i32::MAX` row groups (ordinals are i32 in
+    // memory; the writer omits the i16 wire ordinal when the count does not
+    // fit). `read_list` already refuses counts above `i32::MAX`, and the
+    // per-entry budget admission below is what bounds the allocation.
     let count = admit_list(cursor, facts, size_of::<RowGroupMetaData>(), budget)?;
-    if count > usize::try_from(i16::MAX).map_err(|_| allocation_limit())? + 1 {
-        return Err(malformed());
-    }
     facts.row_groups = facts
         .row_groups
         .checked_add(u64::try_from(count).map_err(|_| allocation_limit())?)
