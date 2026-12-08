@@ -49,6 +49,7 @@ use graphforge_plan::VarLenExpandNode;
 use graphforge_plan::VarLenMode;
 use input_columns::copy_mask;
 use input_columns::push_input_columns;
+use input_columns::required_destination;
 use input_columns::unused_expand_column;
 use metrics::ExpandMetrics;
 use metrics::PartitionMetrics;
@@ -199,12 +200,8 @@ impl VarLenExpandExec {
             .schema()
             .index_of_column_by_name(Some(&src_qual), "node_id")
             .unwrap_or(0);
-        let bound_dst_col_idx = node.bound_destination.as_ref().and_then(|alias| {
-            node.input.schema().index_of_column_by_name(
-                Some(&datafusion::common::TableReference::bare(alias.as_str())),
-                "node_id",
-            )
-        });
+        let bound_dst_col_idx =
+            input_columns::bound_destination_column(&node.input, node.bound_destination.as_ref());
         Self {
             input,
             rel_type_name: node.rel_type_name.clone(),
@@ -1578,6 +1575,8 @@ pub struct ExpandExec {
     /// each traversed relationship before its destination is read. The plan
     /// keeps an equivalent filter above, so it only reduces destination reads.
     edge_predicate: Option<Arc<edge_predicate::PhysicalEdgePredicate>>,
+    /// Input column of [`graphforge_plan::ExpandNode::bound_destination`].
+    pub(super) bound_dst_col_idx: Option<usize>,
     /// What `EXPLAIN ANALYZE` shows; shared by every copy of this node.
     metrics: ExpandMetrics,
 }
@@ -1607,6 +1606,8 @@ impl ExpandExec {
             .schema()
             .index_of_column_by_name(Some(&dst_qual), "node_uuid")
             .unwrap_or(usize::MAX);
+        let bound_dst_col_idx =
+            input_columns::bound_destination_column(&node.input, node.bound_destination.as_ref());
         Self {
             input,
             rel_type_name: node.rel_type_name.clone(),
@@ -1629,6 +1630,7 @@ impl ExpandExec {
             ordinal_identities,
             ordinal_identity_required,
             edge_predicate: None,
+            bound_dst_col_idx,
             metrics: ExpandMetrics::default(),
         }
     }
@@ -1675,6 +1677,7 @@ impl ExpandExec {
             ordinal_identities: self.ordinal_identities.clone(),
             ordinal_identity_required: self.ordinal_identity_required,
             edge_predicate: self.edge_predicate.clone(),
+            bound_dst_col_idx: self.bound_dst_col_idx,
             metrics: self.metrics.clone(),
         })
     }
@@ -1702,6 +1705,7 @@ impl ExpandExec {
             ordinal_identities: self.ordinal_identities.clone(),
             ordinal_identity_required: self.ordinal_identity_required,
             edge_predicate: self.edge_predicate.clone(),
+            bound_dst_col_idx: self.bound_dst_col_idx,
             metrics: self.metrics.clone(),
         })
     }
@@ -1725,6 +1729,7 @@ impl ExpandExec {
             ordinal_identities: self.ordinal_identities.clone(),
             ordinal_identity_required: self.ordinal_identity_required,
             edge_predicate: self.edge_predicate.clone(),
+            bound_dst_col_idx: self.bound_dst_col_idx,
             metrics: self.metrics.partition(partition),
             reservation: std::sync::Mutex::new(crate::fast_path::expand_reservation(context)),
             read_reservation: Arc::new(std::sync::Mutex::new(ChunkedReservation::register(
@@ -1887,6 +1892,9 @@ impl DisplayAs for ExpandExec {
         if let Some(predicate) = &self.edge_predicate {
             write!(f, ", edge_predicate={}", predicate.predicate())?;
         }
+        if let Some(index) = self.bound_dst_col_idx {
+            write!(f, ", bound_destination={index}")?;
+        }
         Ok(())
     }
 }
@@ -1958,6 +1966,7 @@ impl ExecutionPlan for ExpandExec {
             ordinal_identities: self.ordinal_identities.clone(),
             ordinal_identity_required: self.ordinal_identity_required,
             edge_predicate: self.edge_predicate.clone(),
+            bound_dst_col_idx: self.bound_dst_col_idx,
             metrics: self.metrics.clone(),
         }))
     }
@@ -1995,6 +2004,7 @@ impl ExecutionPlan for ExpandExec {
             ordinal_identities: self.ordinal_identities.clone(),
             ordinal_identity_required: self.ordinal_identity_required,
             edge_predicate: self.edge_predicate.clone(),
+            bound_dst_col_idx: self.bound_dst_col_idx,
             metrics: self.metrics.clone(),
         }))
     }
@@ -2167,6 +2177,8 @@ struct SingleHopConfig {
     ordinal_identity_required: bool,
     /// Tested on each traversed relationship before its destination is read.
     edge_predicate: Option<Arc<edge_predicate::PhysicalEdgePredicate>>,
+    /// Input column holding the node id the destination must equal.
+    bound_dst_col_idx: Option<usize>,
     /// This execution's counters, shown by `EXPLAIN ANALYZE`.
     metrics: PartitionMetrics,
     /// #1688 candidate C: the memory-pool reservation for held batches.
@@ -2253,7 +2265,9 @@ fn expand_single_hop_chunk_inner(
     let mut examined = 0usize;
     while position.row < input.num_rows() && triples.len() < max_output {
         let row = position.row;
-        let Some(src) = src_ids.value_at(row) else {
+        // Only the neighbour equal to a bound destination can close the row.
+        let required_dst = required_destination(input, cfg.bound_dst_col_idx, row)?;
+        let (Some(src), Some(required_dst)) = (src_ids.value_at(row), required_dst) else {
             position.row += 1;
             position.neighbor_offset = 0;
             position.seen_edges.clear();
@@ -2266,6 +2280,9 @@ fn expand_single_hop_chunk_inner(
                     .expect("neighbor_offset < len");
                 position.neighbor_offset += 1;
                 examined += 1;
+                if !required_dst.admits(neighbor) {
+                    continue;
+                }
                 if matches!(cfg.direction, Direction::Undirected)
                     && !hop_read::set_insert(
                         position.seen_charge.get_or_insert_with(|| {

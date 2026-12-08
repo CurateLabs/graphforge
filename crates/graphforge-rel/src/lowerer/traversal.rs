@@ -606,6 +606,23 @@ fn try_lower_provider_expand(
     let dst_fields: Vec<Arc<datafusion::arrow::datatypes::Field>> =
         TOPOLOGY_NODES_SCHEMA.fields().iter().cloned().collect();
 
+    // A repeated destination already bound to a node identity is named on the
+    // node, so the traversal skips every other neighbour before materialising
+    // a row: a pattern closed from a hub (`(tag)<-[:HAS_TAG]-(message)` with
+    // both bound) would otherwise emit one row per edge of the hub for every
+    // input row, only for the filter below to keep the one that closes it.
+    let bound_destination = bound_dst.clone().filter(|alias| {
+        input
+            .schema()
+            .index_of_column_by_name(
+                Some(&datafusion::common::TableReference::bare(alias.as_str())),
+                "node_id",
+            )
+            .is_some_and(|index| {
+                input.schema().field(index).data_type()
+                    == &datafusion::arrow::datatypes::DataType::UInt64
+            })
+    });
     let node = graphforge_plan::ExpandNode::new(
         Arc::new(input.clone()),
         rel_name.clone(),
@@ -617,7 +634,8 @@ fn try_lower_provider_expand(
         edge_fields,
         edge_prop_fields,
         dst_fields,
-    );
+    )
+    .with_bound_destination(bound_destination);
     // Register new bindings exactly like the join path. A repeated destination
     // keeps its existing registration and is correlated below.
     var_map.insert(edge, var_alias(edge));

@@ -553,6 +553,12 @@ impl ScalarUDFImpl for CypherEq {
         Ok(DataType::Boolean)
     }
 
+    /// `null = x` and `x = null` are null, so a filter on an equality rejects
+    /// every row on which an operand is null (see [`cypher_value_eq`]).
+    fn is_strict(&self) -> bool {
+        true
+    }
+
     /// Rewrite to the native `=` so DataFusion keeps its optimizations (filter
     /// pushdown, join-key recognition) whenever the operands are statically the
     /// **same** primitive type, or a type can't be resolved (e.g. a `$param`,

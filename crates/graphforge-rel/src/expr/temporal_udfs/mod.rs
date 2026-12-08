@@ -26,13 +26,13 @@ use duration::{
 };
 use graphforge_ir::expr::IrLiteral;
 pub(super) use project::{
-    CYPHER_DATE_PROJECT, CYPHER_DATETIME_FROM_EPOCH, CYPHER_DATETIME_PROJECT,
+    CYPHER_DATE, CYPHER_DATE_PROJECT, CYPHER_DATETIME_FROM_EPOCH, CYPHER_DATETIME_PROJECT,
     CYPHER_LOCALDATETIME_PROJECT, CYPHER_LOCALTIME_PROJECT, CYPHER_TIME_PROJECT,
 };
 #[cfg(test)]
 use project::{
-    CypherDateProject, CypherDateTimeProject, CypherLocalDateTimeProject, CypherLocalTimeProject,
-    CypherTimeProject,
+    CypherDate, CypherDateProject, CypherDateTimeProject, CypherLocalDateTimeProject,
+    CypherLocalTimeProject, CypherTimeProject,
 };
 pub(super) use truncate::{
     CYPHER_DATE_TRUNCATE, CYPHER_DATETIME_TRUNCATE, CYPHER_LOCALDATETIME_TRUNCATE,

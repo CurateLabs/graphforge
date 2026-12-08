@@ -1494,6 +1494,7 @@ fn rewrite_materialization(
             .filter(|index| *index < expand.input_width)
             .collect::<BTreeSet<_>>();
         input_required.insert(expand.src_col_idx);
+        input_required.extend(expand.bound_dst_col_idx);
         let child = rewrite_materialization(Arc::clone(&expand.input), &input_required)?;
         let rebuilt = plan.replace_children(
             vec![child],
@@ -1554,10 +1555,13 @@ fn rewrite_materialization(
 /// Demand through a correlated sub-plan and the seed leaf that feeds it.
 ///
 /// A correlated `OPTIONAL MATCH` seeds its sub-plan with its own outer rows, and
-/// the sub-plan reads only some of their columns. The seed leaf records what
-/// the sub-plan above it asks for; the join rewrites the sub-plan first to learn
+/// an anchored expansion seeds its expansion with its input rows; either
+/// sub-plan reads only some of their columns. The seed leaf records what the
+/// sub-plan above it asks for; the join rewrites the sub-plan first to learn
 /// which columns that is, then asks its outer input for them on top of its own
-/// demand. Returns `None` when `plan` is neither.
+/// demand. Without this an anchored expansion was a barrier, and every hop in
+/// it materialised every column, decoding whole destination node records for
+/// a label test. Returns `None` when `plan` is none of these.
 fn rewrite_correlated_materialization(
     plan: &Arc<dyn ExecutionPlan>,
     required: &BTreeSet<usize>,
@@ -1568,13 +1572,18 @@ fn rewrite_correlated_materialization(
     if let Some(seed) = plan.downcast_ref::<CorrelatedSeedExec>() {
         return Ok(Some(Arc::new(seed.with_demand(required.clone()))));
     }
-    let Some(optional) = plan.downcast_ref::<OptionalMatchExec>() else {
-        return Ok(None);
-    };
-    let Some(seed) = optional.correlated_seed_id() else {
-        return Ok(None);
-    };
-    let (mut left_required, right_required) = optional.input_demand(required);
+    let (seed, (mut left_required, right_required)) =
+        if let Some(optional) = plan.downcast_ref::<OptionalMatchExec>() {
+            let Some(seed) = optional.correlated_seed_id() else {
+                return Ok(None);
+            };
+            (seed, optional.input_demand(required))
+        } else if let Some(anchored) = plan.downcast_ref::<crate::AnchoredExpansionExec>() {
+            // An anchored expansion is seeded with its input rows the same way.
+            (anchored.seed(), anchored.input_demand(required))
+        } else {
+            return Ok(None);
+        };
     let children = plan.children();
     let right = rewrite_materialization(Arc::clone(children[1]), &right_required)?;
     left_required.extend(correlated_seed_demand(&right, seed));
@@ -1678,6 +1687,11 @@ fn materialization_transparent(plan: &dyn ExecutionPlan) -> bool {
         || plan.downcast_ref::<LocalLimitExec>().is_some()
         || plan.downcast_ref::<CoalescePartitionsExec>().is_some()
         || plan.downcast_ref::<RepartitionExec>().is_some()
+        // DataFusion wraps a leaf such as a correlated seed in it; it passes
+        // batches through unchanged.
+        || plan
+            .downcast_ref::<datafusion::physical_plan::coop::CooperativeExec>()
+            .is_some()
 }
 
 fn find_terminal_demand(plan: &Arc<dyn ExecutionPlan>) -> Option<TerminalDemand> {

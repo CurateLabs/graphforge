@@ -395,6 +395,58 @@ fn an_anchor_is_expanded_once_however_many_rows_carry_it() {
     }
 }
 
+/// An expansion materialises only what the query reads of it, also when an
+/// `OPTIONAL MATCH` seeded with the expanded rows follows it, and keeps every
+/// column of them: neither hop reads a relationship's own columns, so neither
+/// reads an edge file.
+#[test]
+fn an_anchored_expansion_reads_only_the_columns_the_query_demands() {
+    let query = "MATCH (person:Person), (other:Person)
+         WITH person, other, count(*) AS pairs
+         WITH person, other
+         MATCH (person)<-[:HAS_CREATOR]-(post:Post)
+         OPTIONAL MATCH (post)<-[:LIKES]-(liker:Person)
+         RETURN person.id AS personId, other.id AS otherId, liker.id AS likerId";
+    // Person 1's posts 100 and 101 are liked by 10, 11, 12 and by 10; person
+    // 2's post 102 by 10 and 11.
+    let mut expected = Vec::new();
+    for (person, likers) in [
+        ("1", &["10", "11", "12", "10"][..]),
+        ("2", &["10", "11"][..]),
+    ] {
+        for other in PEOPLE {
+            for liker in likers {
+                expected.push(vec![
+                    person.to_owned(),
+                    other.to_owned(),
+                    (*liker).to_owned(),
+                ]);
+            }
+        }
+    }
+    expected.sort();
+    for partitions in PARTITIONS {
+        let forge = forge(partitions);
+        let plan = physical_plan(&forge, query);
+        assert_eq!(anchored_expansions(&plan), 1, "{partitions} partitions");
+        assert!(plan.contains("OptionalMatchExec"), "{plan}");
+        let (result, snapshot) = demand::capture(|| forge.execute(query));
+        result.expect("anchored expansion");
+        assert_eq!(snapshot.hops.len(), 2, "{:?}", snapshot.hops);
+        for hop in snapshot.hops.values() {
+            assert_eq!(
+                hop.edge_reads_started, 0,
+                "{partitions} partitions: {hop:?}"
+            );
+            assert_eq!(
+                hop.edge_projected_columns, 0,
+                "{partitions} partitions: {hop:?}"
+            );
+        }
+        assert_eq!(rows(&forge, query), expected, "{partitions} partitions");
+    }
+}
+
 /// A predicate that reads a column of the input as well as the pattern cannot
 /// run inside the expansion; it applies to the joined rows, and the pairs it
 /// rejects are not returned.

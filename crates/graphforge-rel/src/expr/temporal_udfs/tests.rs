@@ -1,15 +1,16 @@
 //! Direct temporal adapter contracts.
 
 use super::{
-    CypherDateProject, CypherDateTimeProject, CypherDateTimeTruncate, CypherDateTruncate,
-    CypherDurationAdd, CypherDurationBetween, CypherDurationParse, CypherDurationScale,
-    CypherLocalDateTimeProject, CypherLocalDateTimeTruncate, CypherLocalTimeProject,
-    CypherLocalTimeTruncate, CypherTemporalArith, CypherTimeProject, CypherTimeTruncate,
-    build_date_struct, build_datetime_struct, build_duration_struct, build_localdatetime_struct,
-    build_time_struct, cast_argument_arrays, date_scalar, date_struct_value, datetime_scalar,
-    datetime_struct_parts, dur_secs_nanos, duration_scalar, duration_struct_parts,
-    duration_value_to_ir, is_temporal_clock_fn, localdatetime_scalar, localdatetime_struct_parts,
-    optional_i64_at, temporal_accessor_valid, temporal_null_scalar, time_scalar, time_struct_parts,
+    CypherDate, CypherDateProject, CypherDateTimeProject, CypherDateTimeTruncate,
+    CypherDateTruncate, CypherDurationAdd, CypherDurationBetween, CypherDurationParse,
+    CypherDurationScale, CypherLocalDateTimeProject, CypherLocalDateTimeTruncate,
+    CypherLocalTimeProject, CypherLocalTimeTruncate, CypherTemporalArith, CypherTimeProject,
+    CypherTimeTruncate, build_date_struct, build_datetime_struct, build_duration_struct,
+    build_localdatetime_struct, build_time_struct, cast_argument_arrays, date_scalar,
+    date_struct_value, datetime_scalar, datetime_struct_parts, dur_secs_nanos, duration_scalar,
+    duration_struct_parts, duration_value_to_ir, is_temporal_clock_fn, localdatetime_scalar,
+    localdatetime_struct_parts, optional_i64_at, temporal_accessor_valid, temporal_null_scalar,
+    time_scalar, time_struct_parts,
 };
 use crate::expr::CypherToString;
 use crate::expr::tests::invoke_test_udf;
@@ -135,6 +136,37 @@ fn temporal_struct_builders_and_extractors_preserve_values_and_nulls() {
     assert_eq!(optional_i64_at(&overrides, 1), None);
     let wrong_override: ArrayRef = Arc::new(Int32Array::from(vec![Some(8)]));
     assert_eq!(optional_i64_at(&wrong_override, 0), None);
+}
+
+#[test]
+fn the_date_of_a_value_is_its_projection_without_overrides_and_null_for_null() {
+    let date = CypherDate::new();
+    assert!(date.is_strict());
+    let projected = |base: ScalarValue| {
+        let mut args = vec![base];
+        args.extend(vec![ScalarValue::Int64(None); 8]);
+        invoke_test_udf(&CypherDateProject::new(), args).unwrap()
+    };
+    // 2024-02-29T10:20:30Z, as a datetime, a date and an ISO string.
+    let bases = [
+        datetime_scalar(Some((19_782, 37_230_000_000_000, 0, None))),
+        date_scalar(Some(19_782)),
+        ScalarValue::Utf8(Some("2024-02-29T10:20:30Z".into())),
+    ];
+    for base in bases {
+        let value = invoke_test_udf(&date, vec![base.clone()]).unwrap();
+        assert_eq!(value.as_ref(), projected(base.clone()).as_ref(), "{base:?}");
+        let value = date_struct_value(value.as_any().downcast_ref().expect("a date struct"), 0);
+        assert_eq!(value, Some(19_782), "{base:?}");
+    }
+    for null in [
+        datetime_scalar(None),
+        ScalarValue::Utf8(None),
+        ScalarValue::Null,
+    ] {
+        let value = invoke_test_udf(&date, vec![null.clone()]).unwrap();
+        assert!(value.is_null(0), "{null:?}");
+    }
 }
 
 #[test]
@@ -389,6 +421,7 @@ fn exact_zero_temporal_udf_metadata_contracts_are_total() {
     check(CypherDurationParse::new());
     check(CypherDurationAdd::new());
     check(CypherDurationScale::new());
+    check(CypherDate::new());
     check(CypherDateProject::new());
     check(CypherLocalTimeProject::new());
     check(CypherLocalTimeTruncate::new());

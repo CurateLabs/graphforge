@@ -49,9 +49,9 @@ mod spatial_lowering;
 mod temporal_lowering;
 mod temporal_udfs;
 use temporal_udfs::{
-    CYPHER_DATE_COMPONENT, CYPHER_DATE_PROJECT, CYPHER_DATE_TRUNCATE, CYPHER_DATETIME_FROM_EPOCH,
-    CYPHER_DATETIME_PROJECT, CYPHER_DATETIME_TRUNCATE, CYPHER_DURATION_ADD,
-    CYPHER_DURATION_BETWEEN, CYPHER_DURATION_COMPONENT, CYPHER_DURATION_PARSE,
+    CYPHER_DATE, CYPHER_DATE_COMPONENT, CYPHER_DATE_PROJECT, CYPHER_DATE_TRUNCATE,
+    CYPHER_DATETIME_FROM_EPOCH, CYPHER_DATETIME_PROJECT, CYPHER_DATETIME_TRUNCATE,
+    CYPHER_DURATION_ADD, CYPHER_DURATION_BETWEEN, CYPHER_DURATION_COMPONENT, CYPHER_DURATION_PARSE,
     CYPHER_DURATION_SCALE, CYPHER_LOCALDATETIME_PROJECT, CYPHER_LOCALDATETIME_TRUNCATE,
     CYPHER_LOCALTIME_PROJECT, CYPHER_LOCALTIME_TRUNCATE, CYPHER_TEMPORAL_ARITH,
     CYPHER_TEMPORAL_COMPONENT, CYPHER_TEMPORAL_ZONE_STR, CYPHER_TIME_PROJECT, CYPHER_TIME_TRUNCATE,
@@ -88,6 +88,43 @@ pub(crate) fn is_comparison_predicate(
     function: &datafusion::logical_expr::expr::ScalarFunction,
 ) -> bool {
     value_semantics::is_comparison_predicate(function)
+}
+
+/// Whether `function` is Cypher equality (`=`), the `cypher_eq` adapter.
+pub(crate) fn is_cypher_equality(
+    function: &datafusion::logical_expr::expr::ScalarFunction,
+) -> bool {
+    *function.func == *CYPHER_EQ
+}
+
+/// Whether `expr` is a date that every row evaluates without failing: a date
+/// column or literal, or `date(v)` of a date, local datetime or datetime column
+/// or literal `v`.
+///
+/// Over such a base `date(v)` reads the base's date component and yields a
+/// date, or null where the base is null; it never parses a string or casts,
+/// so no row can make it fail.
+pub(crate) fn is_total_date_value(expr: &DfExpr, schema: &datafusion::common::DFSchema) -> bool {
+    let date_typed = |expr: &DfExpr, accept: &dyn Fn(&DataType) -> bool| match expr {
+        DfExpr::Column(column) if column.relation.is_some() => expr
+            .get_type(schema)
+            .is_ok_and(|data_type| accept(&data_type)),
+        DfExpr::Literal(value, _) if !value.is_null() => accept(&value.data_type()),
+        _ => false,
+    };
+    if date_typed(expr, &is_date_struct) {
+        return true;
+    }
+    match expr {
+        DfExpr::ScalarFunction(function) if *function.func == *CYPHER_DATE => {
+            matches!(function.args.as_slice(), [base] if date_typed(base, &|data_type| {
+                is_date_struct(data_type)
+                    || is_localdatetime_struct(data_type)
+                    || is_datetime_struct(data_type)
+            }))
+        }
+        _ => false,
+    }
 }
 
 pub(crate) use aggregates::{

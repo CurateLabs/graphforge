@@ -29,6 +29,7 @@ use datafusion::physical_plan::{
 use datafusion_datasource::memory::MemorySourceConfig;
 use futures::{StreamExt, TryStreamExt};
 use graphforge_plan::AnchoredExpansionNode;
+use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -137,6 +138,45 @@ impl AnchoredExpansionExec {
             node.seed,
             schema,
         ))
+    }
+
+    /// Split a demand on this node's output columns into the columns each
+    /// input must really produce: `(input, expansion)`.
+    ///
+    /// The output is the input columns followed by the `expansion_keep_idx`
+    /// expansion columns, and the join reads the key columns of both sides.
+    /// The expansion is seeded with the collected input rows, so the input
+    /// must also produce whatever the expansion reads through its
+    /// [`CorrelatedSeedExec`](crate::CorrelatedSeedExec) leaves; the caller
+    /// adds [`correlated_seed_demand`](super::correlated_seed_demand) once the
+    /// expansion has been rewritten.
+    pub(crate) fn input_demand(
+        &self,
+        required: &BTreeSet<usize>,
+    ) -> (BTreeSet<usize>, BTreeSet<usize>) {
+        let input_width = self.shared.input.schema().fields().len();
+        let mut input_required: BTreeSet<usize> = required
+            .iter()
+            .copied()
+            .filter(|index| *index < input_width)
+            .collect();
+        let mut expansion_required = BTreeSet::new();
+        for &(input_key, expansion_key) in &self.shared.join_keys {
+            input_required.insert(input_key);
+            expansion_required.insert(expansion_key);
+        }
+        expansion_required.extend(
+            required
+                .iter()
+                .filter_map(|index| index.checked_sub(input_width))
+                .filter_map(|kept| self.shared.expansion_keep_idx.get(kept).copied()),
+        );
+        (input_required, expansion_required)
+    }
+
+    /// The id of the seed the expansion reads the input rows through.
+    pub(crate) fn seed(&self) -> u64 {
+        self.shared.seed
     }
 
     fn assemble(

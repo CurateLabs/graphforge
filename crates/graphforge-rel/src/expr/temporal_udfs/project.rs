@@ -57,71 +57,135 @@ impl ScalarUDFImpl for CypherDateProject {
         &self,
         args: ScalarFunctionArgs,
     ) -> datafusion::error::Result<ColumnarValue> {
-        use crate::temporal::{DateOverrides, parse_date_or_datetime_prefix};
-        use datafusion::arrow::array::{Array, StringArray, StructArray};
-        use datafusion::arrow::compute::cast;
-
         validate_heterogeneous_arguments(&args.args)?;
-        let rows = args.number_rows;
         let cols = udf_argument_arrays(&args)?;
-        // A typed temporal-struct base (date / localdatetime / time / datetime) is
-        // read directly; a string base is cast to `Utf8` (handling `Utf8View`).
-        let base = if is_date_struct(cols[0].data_type())
-            || is_localdatetime_struct(cols[0].data_type())
-            || is_time_struct(cols[0].data_type())
-            || is_datetime_struct(cols[0].data_type())
-        {
-            std::sync::Arc::clone(&cols[0])
-        } else {
-            cast(&cols[0], &DataType::Utf8).map_err(datafusion::error::DataFusionError::from)?
-        };
-        // Overrides: cast each to Int64 once (a null/absent override stays null).
-        let ov: Vec<_> = cols[1..9]
-            .iter()
-            .map(|c| cast(c, &DataType::Int64))
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(datafusion::error::DataFusionError::from)?;
-
-        let base_date = |i: usize| -> Option<i64> {
-            if base.is_null(i) {
-                return None;
-            }
-            match base.data_type() {
-                DataType::Struct(_) => {
-                    let s = base.as_any().downcast_ref::<StructArray>()?;
-                    if is_date_struct(base.data_type()) {
-                        date_struct_value(s, i)
-                    } else {
-                        // A `localdatetime`/`datetime` value — take its date component.
-                        Some(localdatetime_struct_parts(s, i)?.0)
-                    }
-                }
-                DataType::Utf8 => parse_date_or_datetime_prefix(
-                    base.as_any().downcast_ref::<StringArray>()?.value(i),
-                ),
-                _ => None,
-            }
-        };
-
-        let out: Vec<Option<i64>> = (0..rows)
-            .map(|i| {
-                let overrides = DateOverrides {
-                    year: optional_i64_at(&ov[0], i),
-                    month: optional_i64_at(&ov[1], i),
-                    day: optional_i64_at(&ov[2], i),
-                    week: optional_i64_at(&ov[3], i),
-                    day_of_week: optional_i64_at(&ov[4], i),
-                    ordinal_day: optional_i64_at(&ov[5], i),
-                    quarter: optional_i64_at(&ov[6], i),
-                    day_of_quarter: optional_i64_at(&ov[7], i),
-                };
-                crate::temporal::project_date(base_date(i)?, &overrides)
-            })
-            .collect();
-        Ok(ColumnarValue::Array(std::sync::Arc::new(
-            build_date_struct(&out),
-        )))
+        project_dates(&cols[0], &cols[1..9], args.number_rows)
     }
+}
+
+/// `date(base)` without overrides (`Temporal3`): the date of a `Date32`, a
+/// typed temporal value or an ISO date/datetime string, as
+/// [`CYPHER_DATE_PROJECT`] computes it with every override absent.
+///
+/// It is a function of its one argument, and a null base yields a null date,
+/// so it declares itself strict: DataFusion then knows that a filter such as
+/// `date(m.creationDate) = date($day)` rejects every row whose `m` was not
+/// matched by a left join, and can turn that join into an inner one.
+pub(in crate::expr) static CYPHER_DATE: LazyLock<ScalarUDF> =
+    LazyLock::new(|| ScalarUDF::new_from_impl(CypherDate::new()));
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub(super) struct CypherDate {
+    signature: Signature,
+}
+
+impl CypherDate {
+    pub(super) fn new() -> Self {
+        Self {
+            signature: Signature::any(1, Volatility::Immutable),
+        }
+    }
+}
+
+impl ScalarUDFImpl for CypherDate {
+    fn name(&self) -> &'static str {
+        "cypher_date"
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, _arg_types: &[DataType]) -> datafusion::error::Result<DataType> {
+        Ok(DataType::Struct(
+            graphforge_ir::arrow_schema::date_struct_fields(),
+        ))
+    }
+
+    fn is_strict(&self) -> bool {
+        true
+    }
+
+    fn invoke_with_args(
+        &self,
+        args: ScalarFunctionArgs,
+    ) -> datafusion::error::Result<ColumnarValue> {
+        validate_heterogeneous_arguments(&args.args)?;
+        let cols = udf_argument_arrays(&args)?;
+        let absent = datafusion::arrow::array::new_null_array(&DataType::Int64, args.number_rows);
+        project_dates(&cols[0], &vec![absent; 8], args.number_rows)
+    }
+}
+
+/// The dates of `base` with the eight `overrides` (`year`, `month`, `day`,
+/// `week`, `dayOfWeek`, `ordinalDay`, `quarter`, `dayOfQuarter`) applied; a
+/// null override keeps the base's component.
+fn project_dates(
+    base: &datafusion::arrow::array::ArrayRef,
+    overrides: &[datafusion::arrow::array::ArrayRef],
+    rows: usize,
+) -> datafusion::error::Result<ColumnarValue> {
+    use crate::temporal::{DateOverrides, parse_date_or_datetime_prefix};
+    use datafusion::arrow::array::{Array, StringArray, StructArray};
+    use datafusion::arrow::compute::cast;
+
+    // A typed temporal-struct base (date / localdatetime / time / datetime) is
+    // read directly; a string base is cast to `Utf8` (handling `Utf8View`).
+    let base = if is_date_struct(base.data_type())
+        || is_localdatetime_struct(base.data_type())
+        || is_time_struct(base.data_type())
+        || is_datetime_struct(base.data_type())
+    {
+        std::sync::Arc::clone(base)
+    } else {
+        cast(base, &DataType::Utf8).map_err(datafusion::error::DataFusionError::from)?
+    };
+    // Overrides: cast each to Int64 once (a null/absent override stays null).
+    let ov: Vec<_> = overrides
+        .iter()
+        .map(|c| cast(c, &DataType::Int64))
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(datafusion::error::DataFusionError::from)?;
+
+    let base_date = |i: usize| -> Option<i64> {
+        if base.is_null(i) {
+            return None;
+        }
+        match base.data_type() {
+            DataType::Struct(_) => {
+                let s = base.as_any().downcast_ref::<StructArray>()?;
+                if is_date_struct(base.data_type()) {
+                    date_struct_value(s, i)
+                } else {
+                    // A `localdatetime`/`datetime` value — take its date component.
+                    Some(localdatetime_struct_parts(s, i)?.0)
+                }
+            }
+            DataType::Utf8 => {
+                parse_date_or_datetime_prefix(base.as_any().downcast_ref::<StringArray>()?.value(i))
+            }
+            _ => None,
+        }
+    };
+
+    let out: Vec<Option<i64>> = (0..rows)
+        .map(|i| {
+            let overrides = DateOverrides {
+                year: optional_i64_at(&ov[0], i),
+                month: optional_i64_at(&ov[1], i),
+                day: optional_i64_at(&ov[2], i),
+                week: optional_i64_at(&ov[3], i),
+                day_of_week: optional_i64_at(&ov[4], i),
+                ordinal_day: optional_i64_at(&ov[5], i),
+                quarter: optional_i64_at(&ov[6], i),
+                day_of_quarter: optional_i64_at(&ov[7], i),
+            };
+            crate::temporal::project_date(base_date(i)?, &overrides)
+        })
+        .collect();
+    Ok(ColumnarValue::Array(std::sync::Arc::new(
+        build_date_struct(&out),
+    )))
 }
 
 /// `localtime`-from-value projection (`Temporal3`): `localtime(base)` /

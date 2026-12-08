@@ -18,6 +18,52 @@ use graphforge_core::GfError;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+/// The input column holding the node id of `alias`, a destination the input
+/// already binds, so the expansion compares each neighbour with it.
+pub(super) fn bound_destination_column(
+    input: &datafusion::logical_expr::LogicalPlan,
+    alias: Option<&String>,
+) -> Option<usize> {
+    input.schema().index_of_column_by_name(
+        Some(&datafusion::common::TableReference::bare(alias?.as_str())),
+        "node_id",
+    )
+}
+
+/// The neighbours that can close one input row.
+#[derive(Clone, Copy)]
+pub(super) enum Destination {
+    /// The expansion binds no destination.
+    Any,
+    /// Only the node the row already binds.
+    Node(u64),
+}
+
+impl Destination {
+    pub(super) fn admits(self, neighbor: u64) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Node(node) => node == neighbor,
+        }
+    }
+}
+
+/// The neighbours that can close `row`, or `None` when the row's bound
+/// destination is null, so none can.
+pub(super) fn required_destination(
+    input: &RecordBatch,
+    column: Option<usize>,
+    row: usize,
+) -> Result<Option<Destination>, GfError> {
+    use crate::ValueAt;
+    Ok(match column {
+        None => Some(Destination::Any),
+        Some(index) => crate::u64_column(input, index)?
+            .value_at(row)
+            .map(Destination::Node),
+    })
+}
+
 /// The copy mask for an expansion that emits `schema` with `input_width` input
 /// columns in front, when only the `required` output columns are read. `None`
 /// means every input column is copied.

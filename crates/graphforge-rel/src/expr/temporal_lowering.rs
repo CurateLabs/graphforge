@@ -3,13 +3,13 @@
 //! Lowering state and dispatch remain in the parent; runtime semantics use existing adapters.
 
 use super::{
-    CYPHER_DATE_PROJECT, CYPHER_DATE_TRUNCATE, CYPHER_DATETIME_FROM_EPOCH, CYPHER_DATETIME_PROJECT,
-    CYPHER_DATETIME_TRUNCATE, CYPHER_DURATION_BETWEEN, CYPHER_DURATION_PARSE,
-    CYPHER_LOCALDATETIME_PROJECT, CYPHER_LOCALDATETIME_TRUNCATE, CYPHER_LOCALTIME_PROJECT,
-    CYPHER_LOCALTIME_TRUNCATE, CYPHER_TIME_PROJECT, CYPHER_TIME_TRUNCATE, DfExpr, ExprId,
-    ExprLowerer, IrExpr, IrLiteral, LoweringError, PathNodeDemand, ScalarValue, date_scalar,
-    datetime_scalar, duration_scalar, lit, localdatetime_scalar, render_temporal, resolve_builtin,
-    temporal_null_scalar, time_scalar,
+    CYPHER_DATE, CYPHER_DATE_PROJECT, CYPHER_DATE_TRUNCATE, CYPHER_DATETIME_FROM_EPOCH,
+    CYPHER_DATETIME_PROJECT, CYPHER_DATETIME_TRUNCATE, CYPHER_DURATION_BETWEEN,
+    CYPHER_DURATION_PARSE, CYPHER_LOCALDATETIME_PROJECT, CYPHER_LOCALDATETIME_TRUNCATE,
+    CYPHER_LOCALTIME_PROJECT, CYPHER_LOCALTIME_TRUNCATE, CYPHER_TIME_PROJECT, CYPHER_TIME_TRUNCATE,
+    DfExpr, ExprId, ExprLowerer, IrExpr, IrLiteral, LoweringError, PathNodeDemand, ScalarValue,
+    date_scalar, datetime_scalar, duration_scalar, lit, localdatetime_scalar, render_temporal,
+    resolve_builtin, temporal_null_scalar, time_scalar,
 };
 
 impl ExprLowerer<'_> {
@@ -232,8 +232,9 @@ impl ExprLowerer<'_> {
             // A map without a `date` anchor is field-construction, not a
             // projection — let the caller's runtime path handle it.
             IrExpr::MapLiteral(_) => return Ok(None),
-            // A bare `date(<expr>)` — extract the date, no overrides.
-            _ => (self.lower(arg)?, std::array::from_fn(|_| null_i64())),
+            // A bare `date(<expr>)` — extract the date, no overrides, through
+            // the strict one-argument form.
+            _ => return Ok(Some(CYPHER_DATE.call(vec![self.lower(arg)?]))),
         };
         let mut call_args = Vec::with_capacity(9);
         call_args.push(base);
