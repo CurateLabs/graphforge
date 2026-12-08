@@ -902,6 +902,7 @@ fn a_skipped_input_column_is_emitted_as_nulls_and_a_demanded_one_is_taken() {
         edge_var: 0,
         edge_list_demanded: true,
         copy_input,
+        input_reference: None,
         out_schema: Arc::clone(&input_schema),
         provider: Arc::new(adjacency::PersistentAdjacencyProvider::new(
             dir.path().to_path_buf(),

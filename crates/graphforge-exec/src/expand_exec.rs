@@ -6,6 +6,7 @@ use crate::adjacency;
 use crate::adjacency::AdjacencyProvider;
 use crate::chunked_reservation::ChunkedReservation;
 use crate::demand;
+use crate::late_attach::{ReferenceSink, WideValueStore};
 use crate::read_resource;
 use crate::string_column;
 use crate::to_df_err;
@@ -48,6 +49,7 @@ use graphforge_ir::Direction;
 use graphforge_plan::VarLenExpandNode;
 use graphforge_plan::VarLenMode;
 use input_columns::copy_mask;
+use input_columns::output_batch_rows;
 use input_columns::push_input_columns;
 use input_columns::required_destination;
 use input_columns::unused_expand_column;
@@ -164,6 +166,9 @@ pub struct VarLenExpandExec {
     /// operator above reads it, so its emitted rows carry nulls and the
     /// copy per path is skipped (#1984).
     copy_input: Option<Arc<[bool]>>,
+    /// The input column emitted as references into a store instead of being
+    /// copied once per path, and that store; see [`crate::late_attach`].
+    input_reference: Option<(usize, Arc<WideValueStore>)>,
     schema: SchemaRef,
     props: Arc<PlanProperties>,
     /// Adjacency source for the BFS — the session-scoped provider injected
@@ -217,6 +222,7 @@ impl VarLenExpandExec {
             edge_var: node.edge_var,
             edge_list_demanded: true,
             copy_input: None,
+            input_reference: None,
             schema,
             props,
             provider,
@@ -276,6 +282,7 @@ impl VarLenExpandExec {
             edge_var: self.edge_var,
             edge_list_demanded: edge_list_demanded || self.expansion != VarLenMode::Trails,
             copy_input: copy_mask(&self.schema, input_width, required),
+            input_reference: self.input_reference.clone(),
             schema: Arc::clone(&self.schema),
             props: Arc::clone(&self.props),
             provider: Arc::clone(&self.provider),
@@ -337,6 +344,9 @@ impl DisplayAs for VarLenExpandExec {
         if let Some(copied) = &self.copy_input {
             write!(f, ", copied={}", copied.iter().filter(|c| **c).count())?;
         }
+        if let Some((column, _)) = &self.input_reference {
+            write!(f, ", by_reference={column}")?;
+        }
         Ok(())
     }
 }
@@ -395,6 +405,7 @@ impl ExecutionPlan for VarLenExpandExec {
             edge_var: self.edge_var,
             edge_list_demanded: self.edge_list_demanded,
             copy_input: self.copy_input.clone(),
+            input_reference: self.input_reference.clone(),
             schema: self.schema.clone(),
             props,
             provider: self.provider.clone(),
@@ -468,6 +479,7 @@ impl ExecutionPlan for VarLenExpandExec {
             edge_var: self.edge_var,
             edge_list_demanded: self.edge_list_demanded,
             copy_input: self.copy_input.clone(),
+            input_reference: ReferenceSink::bind(self.input_reference.as_ref(), &context),
             out_schema: self.schema.clone(),
             provider: self.provider.clone(),
             capture_epoch: self.capture_epoch,
@@ -518,6 +530,8 @@ pub(super) struct ExpandConfig {
     pub(super) edge_list_demanded: bool,
     /// Which input columns the emitted rows copy; see [`VarLenExpandExec`].
     pub(super) copy_input: Option<Arc<[bool]>>,
+    /// The input column emitted as references; see [`VarLenExpandExec`].
+    pub(super) input_reference: Option<ReferenceSink>,
     pub(super) out_schema: SchemaRef,
     /// Adjacency source (#762) — moved into the `'static` execute future.
     pub(super) provider: Arc<dyn AdjacencyProvider>,
@@ -646,30 +660,6 @@ async fn send_chunk(
     sent
 }
 
-/// Rows of an output batch that copies one row of `input` per emitted row. Every
-/// emitted row copies one input row, so the rows per batch follow the input's
-/// average row width. Width is the bytes the rows occupy, not the capacity of the
-/// buffers they were sliced from: one row cut from an 8,192-row scan batch
-/// reports the whole batch's buffers and would cap every output batch at a
-/// handful of rows.
-fn output_batch_rows(input: &RecordBatch) -> usize {
-    let input_slice_bytes = input
-        .columns()
-        .iter()
-        .map(|column| {
-            column
-                .to_data()
-                .get_slice_memory_size()
-                .unwrap_or_else(|_| column.get_array_memory_size())
-        })
-        .sum::<usize>();
-    let row_bytes = input_slice_bytes
-        .checked_div(input.num_rows())
-        .unwrap_or(0)
-        .max(1);
-    (EXPAND_BATCH_INPUT_BYTES / row_bytes).clamp(1, EXPAND_BATCH_MAX_ROWS)
-}
-
 /// Run the variable-length BFS and send the output as bounded batches.
 ///
 /// Output columns = the input (source) columns, then the destination node's
@@ -735,7 +725,7 @@ async fn expand_bfs(
             .map(|index| u64_column(&input, index))
             .transpose()?;
 
-        let max_rows = output_batch_rows(&input);
+        let max_rows = output_batch_rows(&input, cfg.input_reference.as_ref());
 
         let mut pending: Vec<Emission> = Vec::new();
         let mut pending_hops = 0usize;

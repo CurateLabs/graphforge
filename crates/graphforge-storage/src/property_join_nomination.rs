@@ -427,6 +427,14 @@ impl UuidBuildKeyTapExec {
     }
 }
 
+/// The key column a build-key tap reads, when `plan` is one. A tap forwards
+/// every other column of its input unchanged.
+#[must_use]
+pub fn build_key_tap_column(plan: &dyn ExecutionPlan) -> Option<usize> {
+    plan.downcast_ref::<UuidBuildKeyTapExec>()
+        .map(UuidBuildKeyTapExec::uuid_column)
+}
+
 impl DisplayAs for UuidBuildKeyTapExec {
     fn fmt_as(&self, _: DisplayFormatType, f: &mut fmt::Formatter) -> fmt::Result {
         write!(f, "UuidBuildKeyTapExec: column={}", self.uuid_column)

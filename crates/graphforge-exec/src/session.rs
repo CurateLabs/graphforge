@@ -1075,6 +1075,10 @@ impl ExecutionSession {
             .with_physical_optimizer_rule(Arc::new(crate::join_memory::UnsizedBuildJoinRule::new(
                 crate::sort_runs::sort_run_bytes(memory_budget, resources.target_partitions),
             )))
+            // Runs last, once every operator between a traversal and a filter
+            // is final: a wide column only that filter reads travels to it by
+            // reference instead of being copied into every path (#2388).
+            .with_physical_optimizer_rule(Arc::new(crate::late_attach::LateAttachRule))
             .build();
         let ctx = SessionContext::new_with_state(state);
         let semantic_composition_fingerprint = catalog

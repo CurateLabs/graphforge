@@ -234,6 +234,7 @@ async fn traversal_setup_compute_is_recorded_even_when_adjacency_refuses() {
             edge_var: 0,
             edge_list_demanded: true,
             copy_input: None,
+            input_reference: None,
             out_schema: Arc::clone(&schema),
             provider: Arc::new(RefusingAdjacency),
             capture_epoch: 0,
