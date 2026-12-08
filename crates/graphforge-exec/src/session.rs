@@ -585,6 +585,44 @@ fn set_execution_options(config: &mut datafusion::prelude::SessionConfig) {
     config.options_mut().execution.spill_compression = SpillCompression::Lz4Frame;
 }
 
+/// The name of DataFusion's post-optimization `FilterPushdown`, the pass that
+/// builds hash joins' dynamic filters.
+const DYNAMIC_FILTER_PUSHDOWN_RULE: &str = "FilterPushdown(Post)";
+
+/// DataFusion's default physical rules with the join-memory guard, and
+/// [`graphforge_storage::PropertyEqualityBuildRule`] inserted directly before
+/// the post-optimization filter pushdown.
+///
+/// The equality build swaps a hash join's inputs. DataFusion 56 refuses that
+/// swap once `FilterPushdown::new_post_optimization()` has given the join a
+/// dynamic filter for its probe side, so the rule runs after every other
+/// default rule has fixed the join's distribution and embedded projection,
+/// and the pushdown then builds the rebuilt join's own dynamic filter.
+///
+/// # Errors
+/// Fails if DataFusion no longer has a rule named `FilterPushdown(Post)`, so
+/// a renamed rule cannot silently move the swap after the dynamic filters.
+fn session_physical_optimizer_rules(
+    memory_budget_bytes: usize,
+) -> datafusion::error::Result<
+    Vec<Arc<dyn datafusion::physical_optimizer::PhysicalOptimizerRule + Send + Sync>>,
+> {
+    let mut rules = crate::join_memory::physical_optimizer_rules(memory_budget_bytes)?;
+    let Some(position) = rules
+        .iter()
+        .position(|rule| rule.name() == DYNAMIC_FILTER_PUSHDOWN_RULE)
+    else {
+        return Err(DataFusionError::Internal(format!(
+            "DataFusion's physical optimizer has no {DYNAMIC_FILTER_PUSHDOWN_RULE} rule"
+        )));
+    };
+    rules.insert(
+        position,
+        Arc::new(graphforge_storage::PropertyEqualityBuildRule),
+    );
+    Ok(rules)
+}
+
 fn size_sort_merge_reservation(
     config: &mut datafusion::prelude::SessionConfig,
     memory_budget: usize,
@@ -1000,9 +1038,10 @@ impl ExecutionSession {
             .with_runtime_env(runtime.runtime)
             // DataFusion's rules plus the guard that plans a hash join whose
             // build side cannot fit the pool as a spillable sort-merge join
-            // (#1985).
+            // (#1985), and the join rewrites that must precede dynamic
+            // filters (#2385).
             .with_physical_optimizer_rules(
-                crate::join_memory::physical_optimizer_rules(memory_budget)
+                session_physical_optimizer_rules(memory_budget)
                     .map_err(|error| GfError::Execution(format!("physical optimizer: {error}")))?,
             )
             .with_query_planner(Arc::new(GraphForgeQueryPlanner))
@@ -1017,7 +1056,9 @@ impl ExecutionSession {
                 crate::sort_runs::sort_run_bytes(memory_budget, resources.target_partitions),
             )))
             // Property scans wait only on completed filters whose producer is
-            // still authoritative in this final physical plan.
+            // still authoritative in this final physical plan. The equality
+            // build that swaps join inputs runs earlier, before the dynamic
+            // filters exist (see `session_physical_optimizer_rules`).
             .with_physical_optimizer_rule(Arc::new(graphforge_storage::PropertyFilterApprovalRule))
             // A key-only property scan joined to a traversal's destination
             // reads that traversal's frontier. The storage rule only receives

@@ -42,7 +42,8 @@ mod property_join_nomination;
 mod property_join_nomination_tests;
 mod uuid_set;
 pub use property_filter_approval::{
-    PropertyFilterApprovalRule, SelectedEndpointPropertyFilterApprovalRule, is_filtered_uuid_seed,
+    PropertyEqualityBuildRule, PropertyFilterApprovalRule,
+    SelectedEndpointPropertyFilterApprovalRule, is_filtered_uuid_seed,
 };
 pub mod storage_attribution;
 pub mod transient_composition;

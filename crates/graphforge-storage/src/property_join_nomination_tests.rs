@@ -18,7 +18,7 @@ use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::test::TestMemoryExec;
 use futures::StreamExt;
 
-use crate::property_filter_approval::PropertyFilterApprovalRule;
+use crate::property_filter_approval::{PropertyEqualityBuildRule, PropertyFilterApprovalRule};
 use crate::property_join_nomination::{
     NominationLimits, UuidBuildKeyNomination, UuidBuildKeyTapExec,
 };
@@ -591,7 +591,7 @@ fn a_partitioned_equality_anchor_uses_one_build_and_restores_hash_distribution()
         partitioned_equality_join(property_scan(None, Some(equality)), false, Some(vec![0, 2]));
     let original_distribution = original.output_partitioning().clone();
     let original_schema = original.schema();
-    let rewritten = PropertyFilterApprovalRule
+    let rewritten = PropertyEqualityBuildRule
         .optimize(original, &ConfigOptions::default())
         .unwrap();
     assert_eq!(rewritten.schema(), original_schema);
@@ -640,7 +640,7 @@ fn equality_anchor_skips_projection_that_drops_hash_key() {
         DataType::Null,
         "the dropped UUID key is represented as an unevaluable partitioning key"
     );
-    let rewritten = PropertyFilterApprovalRule
+    let rewritten = PropertyEqualityBuildRule
         .optimize(Arc::clone(&original), &ConfigOptions::default())
         .unwrap();
     assert!(rewritten.downcast_ref::<HashJoinExec>().is_some());
@@ -670,7 +670,7 @@ fn equality_anchor_rejects_limits_order_and_stale_nominations() {
         ),
     ] {
         let original = partitioned_equality_join(scan, preserve_order, Some(vec![0, 2]));
-        let after = PropertyFilterApprovalRule
+        let after = PropertyEqualityBuildRule
             .optimize(original, &ConfigOptions::default())
             .unwrap();
         assert!(after.downcast_ref::<HashJoinExec>().is_some());
@@ -740,7 +740,7 @@ fn equality_anchor_retains_the_real_filtered_round_robin_build_pipeline() {
             let original = equality_join_with_pipeline(Arc::clone(&pipeline));
             let schema = original.schema();
             let distribution = original.output_partitioning().clone();
-            let rewritten = PropertyFilterApprovalRule
+            let rewritten = PropertyEqualityBuildRule
                 .optimize(original, &ConfigOptions::default())
                 .unwrap();
             assert_eq!(rewritten.schema(), schema);
@@ -799,7 +799,7 @@ fn equality_anchor_rejects_unmatched_null_and_computed_residual_predicates() {
         let predicate = Arc::new(BinaryExpr::new(left, Operator::Eq, right));
         let pipeline = strict_property_filter_pipeline(predicate, true);
         let original = equality_join_with_pipeline(pipeline);
-        let rewritten = PropertyFilterApprovalRule
+        let rewritten = PropertyEqualityBuildRule
             .optimize(Arc::clone(&original), &ConfigOptions::default())
             .unwrap();
         assert!(Arc::ptr_eq(&original, &rewritten));

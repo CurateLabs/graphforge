@@ -221,6 +221,49 @@ impl PhysicalOptimizerRule for SelectedEndpointPropertyFilterApprovalRule {
     }
 }
 
+/// Builds a strict property-equality scan once for an anchored INNER join.
+///
+/// A partitioned INNER join whose probe side is a strict property-equality
+/// scan, hashed on its UUID key, is rebuilt with that scan as its single
+/// collected build side: the anchor reads the scan once instead of once per
+/// hash partition, and the original output distribution is restored above the
+/// join. The rewrite swaps the join's inputs, so it must run before
+/// DataFusion's `FilterPushdown::new_post_optimization()`: a hash join that
+/// already produces a dynamic filter for its probe side cannot have its inputs
+/// swapped, and that post-optimization pass then builds the rebuilt join's own
+/// dynamic filter over its new probe side. It must also run after
+/// `EnsureRequirements` and `ProjectionPushdown`, which give the join the
+/// partitioning and embedded projection the rewrite preserves.
+#[derive(Debug, Default)]
+pub struct PropertyEqualityBuildRule;
+
+impl PhysicalOptimizerRule for PropertyEqualityBuildRule {
+    fn optimize(
+        &self,
+        plan: Arc<dyn ExecutionPlan>,
+        _config: &ConfigOptions,
+    ) -> Result<Arc<dyn ExecutionPlan>, DataFusionError> {
+        plan.transform_up(|node| {
+            let Some(join) = node.downcast_ref::<HashJoinExec>() else {
+                return Ok(Transformed::no(node));
+            };
+            Ok(match equality_anchor::shared_equality_build(join)? {
+                Some(rebuilt) => Transformed::yes(rebuilt),
+                None => Transformed::no(node),
+            })
+        })
+        .map(|transformed| transformed.data)
+    }
+
+    fn name(&self) -> &'static str {
+        "graphforge_property_equality_build"
+    }
+
+    fn schema_check(&self) -> bool {
+        true
+    }
+}
+
 impl PhysicalOptimizerRule for PropertyFilterApprovalRule {
     fn optimize(
         &self,
@@ -231,9 +274,6 @@ impl PhysicalOptimizerRule for PropertyFilterApprovalRule {
             let Some(join) = node.downcast_ref::<HashJoinExec>() else {
                 return Ok(Transformed::no(node));
             };
-            if let Some(rebuilt) = equality_anchor::shared_equality_build(join)? {
-                return Ok(Transformed::yes(rebuilt));
-            }
             if *join.join_type() == JoinType::Right {
                 let Some(rebuilt) = nominate_collect_left_right(join)? else {
                     return Ok(Transformed::no(node));
