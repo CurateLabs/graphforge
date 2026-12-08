@@ -725,3 +725,45 @@ async fn a_sort_refused_by_its_spill_cap_releases_its_memory_and_spill_files() {
         "spill files outlived the refusal"
     );
 }
+
+/// An aborted task that still holds a read's context can create a spill file
+/// after every earlier one is deleted. The read waits for that task, and once
+/// it returns, its file is gone; the session's working directory goes with
+/// the session.
+#[tokio::test]
+async fn a_task_holding_the_read_context_holds_the_read_open_after_its_files_are_deleted() {
+    let spill = TempDir::new().unwrap();
+    let (session, _dir) = session_over(&keyed_rows(), LARGE_BUDGET, &spill, None);
+    let (context, release) = session.query_task_context().unwrap();
+    let release = release.expect("a spilling session releases its reads");
+    let disk = Arc::clone(&context.runtime_env().disk_manager);
+    drop(disk.create_tmp_file("first").unwrap());
+    let (go, go_rx) = std::sync::mpsc::channel::<()>();
+    let task = std::thread::spawn(move || {
+        go_rx.recv().unwrap();
+        // An aborted task's last poll: every earlier file is deleted.
+        let late = context
+            .runtime_env()
+            .disk_manager
+            .create_tmp_file("late")
+            .unwrap();
+        late.path().unwrap().to_path_buf()
+    });
+    drop(disk);
+    let mut released = std::pin::pin!(release.released());
+    assert!(
+        futures::poll!(released.as_mut()).is_pending(),
+        "the read returned while a task holding its context could still create a spill file"
+    );
+    go.send(()).unwrap();
+    let late = task.join().unwrap();
+    released.await;
+    assert!(!late.exists(), "{} outlived the read", late.display());
+    assert_eq!(files_under(spill.path()), 0);
+    drop(session);
+    assert_eq!(
+        std::fs::read_dir(spill.path()).unwrap().count(),
+        0,
+        "the session's working directory outlived the session"
+    );
+}

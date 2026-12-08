@@ -24,9 +24,9 @@
 //! round-trips exactly and DataFusion's own reader never sees a frame Arrow
 //! would refuse. A refused frame is a [`CorruptSpillFile`] error.
 //!
-//! Every file the factory creates is also counted until it is deleted
-//! ([`LiveSpillFiles`]), so a query can wait for its spill files to go before
-//! it returns.
+//! A query's spill files, and the disk manager that creates them, hold the
+//! query's [`QuerySpillScope`] open, so a query can wait until its spill files
+//! are gone and no task of it can create another before it returns.
 //!
 //! Memory: no allocation is ever sized from an unvalidated length. The reader
 //! holds only the bytes of the current frame that are actually present in the
@@ -40,7 +40,6 @@ use std::collections::VecDeque;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 
 use arrow::buffer::{Buffer, MutableBuffer};
@@ -84,100 +83,114 @@ impl CorruptSpillFile {
     }
 }
 
-/// The spill files of one query session that exist on disk.
+/// Holds one query's spill scope open.
+///
+/// The query's disk manager holds one, so every task that still holds the
+/// query's [`TaskContext`](datafusion::execution::TaskContext) can create a
+/// spill file, and every spill file the query created holds one until it is
+/// deleted. The scope closes when the last holder is dropped: from then on no
+/// spill file of the query exists on disk and none can be created.
+#[derive(Clone, Debug)]
+pub(crate) struct QuerySpillScope {
+    /// Nothing is ever sent; dropping the last holder drops the sender, which
+    /// is what completes [`QuerySpillRelease::released`].
+    _open: Arc<tokio::sync::oneshot::Sender<std::convert::Infallible>>,
+}
+
+/// Completes once its query's [`QuerySpillScope`] has closed.
 ///
 /// A query's operators can outlive the stream that returned its rows: when a
 /// `LIMIT` is met, the exchange tasks still running its partitions are
-/// aborted, and the runtime drops an aborted task, with the spill files it
-/// holds, only after the query has returned (a nested-loop join's spilled
-/// build side outlived both the query and the instance). The query therefore
-/// waits on [`released`](Self::released) before it returns.
-#[derive(Debug, Default)]
-pub(crate) struct LiveSpillFiles {
-    count: AtomicUsize,
-    deleted: tokio::sync::Notify,
-}
+/// aborted, and the runtime drops an aborted task only after the query has
+/// returned. Until then the task can still create a spill file on its last
+/// poll, and a blocking spill write cannot be aborted at all. Counting the
+/// files on disk cannot tell that no such task is left (the count can read
+/// zero just before a late file is created), but the scope stays open while
+/// any of them can still create one.
+#[derive(Debug)]
+pub(crate) struct QuerySpillRelease(tokio::sync::oneshot::Receiver<std::convert::Infallible>);
 
-impl LiveSpillFiles {
-    /// Spill files created and not yet deleted.
-    pub(crate) fn count(&self) -> usize {
-        self.count.load(Ordering::Acquire)
-    }
-
-    /// Completes once every spill file created so far has been deleted.
-    pub(crate) async fn released(&self) {
-        loop {
-            let deleted = self.deleted.notified();
-            let mut deleted = std::pin::pin!(deleted);
-            // Registered before the count is read, so a deletion between the
-            // read and the wait still wakes it.
-            deleted.as_mut().enable();
-            if self.count() == 0 {
-                return;
-            }
-            deleted.await;
-        }
-    }
-
-    fn track(self: &Arc<Self>) -> LiveSpillFile {
-        self.count.fetch_add(1, Ordering::AcqRel);
-        LiveSpillFile(Arc::clone(self))
+impl QuerySpillRelease {
+    /// Completes once the query's spill files are deleted and no task left
+    /// holds its disk manager.
+    pub(crate) async fn released(self) {
+        let Err(tokio::sync::oneshot::error::RecvError { .. }) = self.0.await;
     }
 }
 
-/// One counted spill file; dropped after the file it counts.
-struct LiveSpillFile(Arc<LiveSpillFiles>);
-
-impl Drop for LiveSpillFile {
-    fn drop(&mut self) {
-        if self.0.count.fetch_sub(1, Ordering::AcqRel) == 1 {
-            self.0.deleted.notify_waiters();
-        }
-    }
+/// A new, open query spill scope and what completes once it closes.
+pub(crate) fn query_spill_scope() -> (QuerySpillScope, QuerySpillRelease) {
+    let (open, closed) = tokio::sync::oneshot::channel();
+    (
+        QuerySpillScope {
+            _open: Arc::new(open),
+        },
+        QuerySpillRelease(closed),
+    )
 }
 
-/// A disk manager builder whose spill files come from `files`, are validated
-/// as they are read back, and are counted in `live` until they are deleted.
+/// The stock disk manager a session's spill files are created through, and
+/// the validating disk managers built over it.
 ///
-/// The returned builder carries `files`' temporary-directory cap and merge
-/// fan-in, so DataFusion's runtime reports and applies the same settings; the
-/// cap itself is enforced by `files`' writers.
-pub(crate) fn validated_disk_manager(
-    files: DiskManagerBuilder,
-    live: Arc<LiveSpillFiles>,
-) -> Result<DiskManagerBuilder> {
-    let files = Arc::new(files.build()?);
-    let max_temp_directory_size = files.max_temp_directory_size();
-    let max_spill_merge_fan_in = files.max_spill_merge_fan_in();
-    Ok(DiskManagerBuilder::default()
-        .with_temp_file_factory(Arc::new(ValidatedSpillFiles { files, live }))
-        .with_max_temp_directory_size(max_temp_directory_size)
-        .with_max_spill_merge_fan_in(max_spill_merge_fan_in))
+/// Every disk manager built here shares the stock one, so its
+/// temporary-directory cap and working directory are the session's, whichever
+/// query's disk manager creates the file.
+#[derive(Clone, Debug)]
+pub(crate) struct ValidatedSpillDisk {
+    files: Arc<DiskManager>,
+}
+
+impl ValidatedSpillDisk {
+    /// The stock disk manager `files` builds.
+    pub(crate) fn new(files: DiskManagerBuilder) -> Result<Self> {
+        Ok(Self {
+            files: Arc::new(files.build()?),
+        })
+    }
+
+    /// A disk manager builder whose spill files are created through the
+    /// stock disk manager, validated as they are read back, and, with a
+    /// `scope`, hold it open until they are deleted.
+    ///
+    /// The returned builder carries the stock manager's temporary-directory
+    /// cap and merge fan-in, so DataFusion's runtime reports and applies the
+    /// same settings; the cap itself is enforced by the stock manager's
+    /// writers.
+    pub(crate) fn builder(&self, scope: Option<QuerySpillScope>) -> DiskManagerBuilder {
+        DiskManagerBuilder::default()
+            .with_temp_file_factory(Arc::new(ValidatedSpillFiles {
+                files: Arc::clone(&self.files),
+                scope,
+            }))
+            .with_max_temp_directory_size(self.files.max_temp_directory_size())
+            .with_max_spill_merge_fan_in(self.files.max_spill_merge_fan_in())
+    }
 }
 
 /// Creates spill files through a stock [`DiskManager`], validates them on read
-/// and counts them until they are deleted.
+/// and makes each hold the query's scope until it is deleted.
 #[derive(Debug)]
 struct ValidatedSpillFiles {
     files: Arc<DiskManager>,
-    live: Arc<LiveSpillFiles>,
+    scope: Option<QuerySpillScope>,
 }
 
 impl TempFileFactory for ValidatedSpillFiles {
     fn create_temp_file(&self, description: &str) -> Result<Arc<dyn SpillFile>> {
-        let file = self.files.create_tmp_file(description)?;
+        // `self` holds the scope while the file is created, so it cannot
+        // close between the file reaching the disk and the file holding it.
         Ok(Arc::new(ValidatedSpillFile {
-            file,
-            _live: self.live.track(),
+            file: self.files.create_tmp_file(description)?,
+            _scope: self.scope.clone(),
         }))
     }
 }
 
 struct ValidatedSpillFile {
     /// The stock file, which deletes itself when dropped. Fields drop in
-    /// declaration order, so it is gone before `_live` counts it out.
+    /// declaration order, so it is gone before `_scope` is released.
     file: Arc<dyn SpillFile>,
-    _live: LiveSpillFile,
+    _scope: Option<QuerySpillScope>,
 }
 
 #[async_trait::async_trait]

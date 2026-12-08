@@ -495,7 +495,9 @@ impl Default for SessionResourceConfig {
 /// directory under its cap; disabled means no disk manager at all, not
 /// DataFusion's default of the OS temporary directory, which is unbounded and
 /// RAM-backed on some hosts. Spill files are validated as they are read back
-/// ([`crate::validated_spill`]) and counted until they are deleted.
+/// ([`crate::validated_spill`]); a collected read gives its query a runtime of
+/// its own over the same pool and stock disk manager
+/// ([`ExecutionSession::query_task_context`]).
 pub(crate) fn session_runtime(
     resources: &SessionResourceConfig,
 ) -> Result<SessionRuntime, GfError> {
@@ -512,7 +514,7 @@ pub(crate) fn session_runtime(
     );
     let mut runtime_builder = datafusion::execution::runtime_env::RuntimeEnvBuilder::new()
         .with_memory_pool(Arc::new(pool));
-    let spill_files = Arc::new(crate::validated_spill::LiveSpillFiles::default());
+    let mut spill_disk = None;
     if let (true, Some(dir)) = (resources.spill_enabled, &resources.spill_directory) {
         std::fs::create_dir_all(dir)
             .map_err(|error| GfError::Storage(format!("query spill directory: {error}")))?;
@@ -527,10 +529,10 @@ pub(crate) fn session_runtime(
         }
         // DataFusion decodes spill files without Arrow validation, so every
         // frame is validated before it reaches that decoder (#2354).
-        let validated =
-            crate::validated_spill::validated_disk_manager(files, Arc::clone(&spill_files))
-                .map_err(|error| GfError::Storage(format!("query spill directory: {error}")))?;
-        runtime_builder = runtime_builder.with_disk_manager_builder(validated);
+        let validated = crate::validated_spill::ValidatedSpillDisk::new(files)
+            .map_err(|error| GfError::Storage(format!("query spill directory: {error}")))?;
+        runtime_builder = runtime_builder.with_disk_manager_builder(validated.builder(None));
+        spill_disk = Some(validated);
     } else {
         runtime_builder = runtime_builder.with_disk_manager_builder(
             datafusion::execution::disk_manager::DiskManagerBuilder::default()
@@ -546,7 +548,7 @@ pub(crate) fn session_runtime(
     Ok(SessionRuntime {
         runtime,
         memory_peak,
-        spill_files,
+        spill_disk,
     })
 }
 
@@ -555,8 +557,9 @@ pub(crate) struct SessionRuntime {
     pub(crate) runtime: Arc<datafusion::execution::runtime_env::RuntimeEnv>,
     /// The high-water mark of the pool the runtime owns.
     pub(crate) memory_peak: Arc<std::sync::atomic::AtomicUsize>,
-    /// The runtime's spill files that are still on disk.
-    pub(crate) spill_files: Arc<crate::validated_spill::LiveSpillFiles>,
+    /// The stock disk manager the runtime spills through; `None` when spill
+    /// is disabled.
+    pub(crate) spill_disk: Option<crate::validated_spill::ValidatedSpillDisk>,
 }
 
 /// The DataFusion options every GraphForge session runs with.
@@ -735,9 +738,10 @@ pub struct ExecutionSession {
     /// Cumulative session-pool high-water mark reported in [`ExecutionStats`].
     /// Repeated and concurrent reads share this gauge without resetting it.
     memory_peak: Arc<std::sync::atomic::AtomicUsize>,
-    /// The session's spill files that are still on disk; a read waits for
-    /// them to be deleted before it returns.
-    spill_files: Arc<crate::validated_spill::LiveSpillFiles>,
+    /// The stock disk manager the session spills through, from which each
+    /// collected read builds a disk manager of its own; `None` when spill is
+    /// disabled.
+    spill_disk: Option<crate::validated_spill::ValidatedSpillDisk>,
     /// Differential-test strategy, absent from ordinary builds.
     #[cfg(feature = "differential-testing")]
     relational_fixed_hop_reference: bool,
@@ -1093,7 +1097,7 @@ impl ExecutionSession {
             owned_adjacency,
             memory_budget_bytes: resources.memory_budget_bytes,
             memory_peak: runtime.memory_peak,
-            spill_files: runtime.spill_files,
+            spill_disk: runtime.spill_disk,
             #[cfg(feature = "differential-testing")]
             relational_fixed_hop_reference: false,
         })
@@ -1657,10 +1661,9 @@ impl ExecutionSession {
     /// [`GraphForgeQueryPlanner`], and collects the resulting batches.
     /// `CREATE` plans should use [`execute_create`](Self::execute_create).
     ///
-    /// It returns once the session's spill files are deleted, so a query that
-    /// a `LIMIT` ends early leaves none behind. A stream that
-    /// [`execute_plan_stream`](Self::execute_plan_stream) returned from the same
-    /// session keeps its spill files until it is dropped, and this waits for it.
+    /// It returns once the query's spill files are deleted and none of its
+    /// tasks is left to create another, so a query that a `LIMIT` ends early
+    /// leaves none behind ([`query_task_context`](Self::query_task_context)).
     ///
     /// # Errors
     /// Returns [`GfError`] if lowering, parameter binding, physical planning, or
@@ -1673,7 +1676,7 @@ impl ExecutionSession {
         let resolved_plan = self.resolve_row_count_expressions(plan, params).await?;
         let (physical, fallback_schema) = self.plan_physical(&resolved_plan, params).await?;
 
-        let task_ctx = self.ctx.task_ctx();
+        let (task_ctx, spill_release) = self.query_task_context()?;
         let memory_reserved_before = task_ctx.memory_pool().reserved();
         let collected =
             path_hydration::collect_guarded(Arc::clone(&physical), Arc::clone(&task_ctx)).await;
@@ -1694,10 +1697,14 @@ impl ExecutionSession {
             task_ctx.session_config().batch_size(),
         );
         // A LIMIT can end the query while aborted exchange tasks still hold
-        // spill files; the runtime drops them after `collect` returns. The
-        // plan holds spilled join build sides too. Return once they are gone.
+        // its context, and with it spill files or the means to create one;
+        // the runtime drops them after `collect` returns. The plan holds
+        // spilled join build sides too. Return once they are all gone.
         drop(physical);
-        self.spill_files.released().await;
+        drop(task_ctx);
+        if let Some(release) = spill_release {
+            release.released().await;
+        }
         let mut batches = collected.map_err(GfError::from_execution_error)?;
 
         // DataFusion's collect may return zero batches for an empty stream.
@@ -1723,6 +1730,45 @@ impl ExecutionSession {
             side_effects: None,
             mutation_receipt: None,
         })
+    }
+
+    /// The task context one collected read executes with, and, when the
+    /// session spills, what completes once the read's spill files are gone.
+    ///
+    /// The context's runtime is the session's, but for its disk manager: one
+    /// of the read's own, over the session's stock disk manager (so the
+    /// temporary-directory cap and working directory stay the session's),
+    /// that holds the read's [`QuerySpillScope`] open. So does every spill file
+    /// it creates. Every task the read spawns holds the context, so the scope
+    /// closes only once each of them is dropped and each spill file deleted;
+    /// a file cannot appear after that, as nothing is left to create it. The
+    /// caller drops the context before it awaits the release.
+    ///
+    /// [`QuerySpillScope`]: crate::validated_spill::QuerySpillScope
+    pub(crate) fn query_task_context(
+        &self,
+    ) -> Result<
+        (
+            Arc<datafusion::execution::TaskContext>,
+            Option<crate::validated_spill::QuerySpillRelease>,
+        ),
+        GfError,
+    > {
+        let Some(spill_disk) = &self.spill_disk else {
+            return Ok((self.ctx.task_ctx(), None));
+        };
+        let (scope, release) = crate::validated_spill::query_spill_scope();
+        let disk_manager = spill_disk
+            .builder(Some(scope))
+            .build()
+            .map_err(|error| GfError::Storage(format!("query spill directory: {error}")))?;
+        let runtime = datafusion::execution::runtime_env::RuntimeEnv {
+            disk_manager: Arc::new(disk_manager),
+            ..self.ctx.runtime_env().as_ref().clone()
+        };
+        let task_ctx =
+            datafusion::execution::TaskContext::from(&self.ctx).with_runtime(Arc::new(runtime));
+        Ok((Arc::new(task_ctx), Some(release)))
     }
 
     async fn resolve_row_count_expressions(
