@@ -123,3 +123,83 @@ async fn attached_batches_are_bounded_and_resolve_every_reference() {
         "the attached values are released once handed on"
     );
 }
+
+/// One large list among many empty ones: the attached batches are sized by
+/// each referenced row, not by the column's average row.
+#[tokio::test]
+async fn a_large_row_among_small_ones_still_bounds_each_attached_batch() {
+    let session = SessionContext::new();
+    let context = session.task_ctx();
+    let store = Arc::new(WideValueStore::default());
+    // Row 0 holds 1 MiB (131,072 values); rows 1..1024 are empty, so the
+    // column's average row is about 1 KiB.
+    let rows = 1024;
+    let mut lengths = vec![0_usize; rows];
+    lengths[0] = 131_072;
+    let lists: ArrayRef = Arc::new(ListArray::new(
+        Arc::new(Field::new_list_field(DataType::Int64, false)),
+        OffsetBuffer::from_lengths(lengths),
+        Arc::new(Int64Array::from(vec![7_i64; 131_072])),
+        None,
+    ));
+    let batch = store.retain(&lists, context.memory_pool()).unwrap();
+    // Every path repeats the one large row: 64 MiB of values in all.
+    let references = UInt64Array::from_iter_values((0..64).map(|_| encode_reference(batch, 0)));
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "wide",
+        DataType::UInt64,
+        true,
+    )]));
+    let input = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(references)]).unwrap();
+    let source: Arc<dyn ExecutionPlan> =
+        MemorySourceConfig::try_new_exec(&[vec![input]], schema, None).unwrap();
+    let field = Arc::new(Field::new("wide", lists.data_type().clone(), true));
+    let attach = LateAttachExec::try_new(source, 0, field, store).unwrap();
+    let batches: Vec<RecordBatch> = attach
+        .execute(0, context)
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 64);
+    for out in &batches {
+        let bytes = out.column(0).get_array_memory_size();
+        assert!(
+            bytes <= ATTACH_BATCH_BYTES + (1 << 20),
+            "an attached batch holds {bytes} bytes"
+        );
+    }
+}
+
+/// The copy is charged before it is made: a pool that cannot hold one
+/// attached batch refuses it with a resource error.
+#[tokio::test]
+async fn an_attached_batch_the_pool_cannot_hold_is_refused() {
+    use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+    let store = Arc::new(WideValueStore::default());
+    let lists = wide_lists(1, 131_072);
+    let runtime = RuntimeEnvBuilder::new()
+        .with_memory_pool(Arc::new(GreedyMemoryPool::new(3 << 20)))
+        .build_arc()
+        .unwrap();
+    let context = Arc::new(datafusion::execution::TaskContext::default().with_runtime(runtime));
+    let batch = store.retain(&lists, context.memory_pool()).unwrap();
+    // Three copies of a 1 MiB row need 3 MiB beside the 1 MiB retained.
+    let references = UInt64Array::from_iter_values((0..3).map(|_| encode_reference(batch, 0)));
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "wide",
+        DataType::UInt64,
+        true,
+    )]));
+    let input = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(references)]).unwrap();
+    let source: Arc<dyn ExecutionPlan> =
+        MemorySourceConfig::try_new_exec(&[vec![input]], schema, None).unwrap();
+    let field = Arc::new(Field::new("wide", lists.data_type().clone(), true));
+    let attach = LateAttachExec::try_new(source, 0, field, store).unwrap();
+    let result: Result<Vec<RecordBatch>, _> =
+        attach.execute(0, context).unwrap().try_collect().await;
+    assert!(
+        matches!(result, Err(DataFusionError::ResourcesExhausted(_))),
+        "{result:?}"
+    );
+}

@@ -114,8 +114,9 @@ struct StoreState {
 #[derive(Debug)]
 struct RetainedColumn {
     values: ArrayRef,
-    /// The average bytes one row occupies, used to size attached batches.
-    row_bytes: usize,
+    /// The bytes each row's value occupies once copied, which sizes the
+    /// attached batches and their charge before they are built.
+    row_bytes: Vec<usize>,
 }
 
 impl WideValueStore {
@@ -146,22 +147,22 @@ impl WideValueStore {
         let batch = u32::try_from(state.columns.len()).map_err(|_| {
             DataFusionError::Internal("LateAttach retained more than u32::MAX batches".into())
         })?;
+        let row_bytes: Vec<usize> = (0..values.len())
+            .map(|row| value_bytes(values.as_ref(), row, 1))
+            .collect();
         let StoreState {
             tracker, charge, ..
         } = &mut *state;
         let added = tracker.count_array(values.as_ref());
+        let sizes = row_bytes.capacity() * std::mem::size_of::<usize>();
         if let Some((_, reservation)) = charge.as_mut() {
-            reservation.try_grow(added).inspect_err(|_| {
+            reservation.try_grow(added + sizes).inspect_err(|_| {
                 tracker.uncount_array(values.as_ref());
             })?;
         }
-        let bytes = values
-            .to_data()
-            .get_slice_memory_size()
-            .unwrap_or_else(|_| values.get_array_memory_size());
         state.columns.push(RetainedColumn {
             values: Arc::clone(values),
-            row_bytes: bytes.checked_div(values.len()).unwrap_or(0).max(1),
+            row_bytes,
         });
         state.by_address.insert(address, batch);
         Ok(batch)
@@ -174,18 +175,19 @@ impl WideValueStore {
         ))
     }
 
-    /// The estimated bytes of each referenced value, 0 for a null reference.
+    /// The bytes each referenced value occupies once copied, 0 for a null
+    /// reference.
     fn row_bytes(&self, references: &UInt64Array) -> Result<Vec<usize>> {
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         references
             .iter()
             .map(|reference| {
                 reference.map_or(Ok(0), |reference| {
-                    let (batch, _) = decode_reference(reference);
+                    let (batch, row) = decode_reference(reference);
                     state
                         .columns
                         .get(batch)
-                        .map(|column| column.row_bytes)
+                        .and_then(|column| column.row_bytes.get(row).copied())
                         .ok_or_else(|| unknown_reference(reference))
                 })
             })
@@ -239,6 +241,82 @@ fn unknown_reference(reference: u64) -> DataFusionError {
     DataFusionError::Internal(format!(
         "LateAttach reference {reference:#x} names no retained value"
     ))
+}
+
+/// The bytes rows `start..start + len` of `array` occupy once copied into a
+/// compact array: offsets, validity and the values they reach, following list
+/// offsets into the child so that one large list is not averaged with its
+/// neighbours.
+fn value_bytes(array: &dyn Array, start: usize, len: usize) -> usize {
+    let validity = if array.null_count() > 0 {
+        len.div_ceil(8)
+    } else {
+        0
+    };
+    let nested = match array.data_type() {
+        DataType::List(_) => {
+            let list = array.as_list::<i32>();
+            let offsets = list.value_offsets();
+            let (begin, end) = (
+                offsets[start].unsigned_abs(),
+                offsets[start + len].unsigned_abs(),
+            );
+            4 * (len + 1)
+                + value_bytes(
+                    list.values().as_ref(),
+                    begin as usize,
+                    (end - begin) as usize,
+                )
+        }
+        DataType::LargeList(_) => {
+            let list = array.as_list::<i64>();
+            let offsets = list.value_offsets();
+            let begin = usize::try_from(offsets[start]).unwrap_or(0);
+            let end = usize::try_from(offsets[start + len]).unwrap_or(begin);
+            8 * (len + 1) + value_bytes(list.values().as_ref(), begin, end - begin)
+        }
+        DataType::Map(_, _) => {
+            let map = array.as_map();
+            let offsets = map.value_offsets();
+            let (begin, end) = (
+                offsets[start].unsigned_abs(),
+                offsets[start + len].unsigned_abs(),
+            );
+            4 * (len + 1) + value_bytes(map.entries(), begin as usize, (end - begin) as usize)
+        }
+        DataType::FixedSizeList(_, width) => {
+            let list = array.as_fixed_size_list();
+            let width = width.unsigned_abs() as usize;
+            value_bytes(
+                list.values().as_ref(),
+                list.value_offset_at(start),
+                len * width,
+            )
+        }
+        DataType::Struct(_) => array
+            .as_struct()
+            .columns()
+            .iter()
+            .map(|column| value_bytes(column.as_ref(), start, len))
+            .sum(),
+        DataType::Utf8 => {
+            let offsets = array.as_string::<i32>().value_offsets();
+            4 * (len + 1) + (offsets[start + len] - offsets[start]).unsigned_abs() as usize
+        }
+        DataType::Binary => {
+            let offsets = array.as_binary::<i32>().value_offsets();
+            4 * (len + 1) + (offsets[start + len] - offsets[start]).unsigned_abs() as usize
+        }
+        data_type => match data_type.primitive_width() {
+            Some(width) => width * len,
+            None => array
+                .slice(start, len)
+                .to_data()
+                .get_slice_memory_size()
+                .unwrap_or_else(|_| array.get_array_memory_size()),
+        },
+    };
+    validity + nested
 }
 
 /// What an expansion needs to emit one input column as references.
@@ -464,9 +542,12 @@ impl LateAttachStream {
         if finished {
             self.pending = None;
         }
+        // Charge the copy before it is made, then settle on what it holds.
+        self.reservation.try_grow(bytes)?;
         let references = rows.column(self.column).as_primitive::<UInt64Type>();
         let values = self.store.resolve(references, &self.data_type)?;
-        self.reservation.try_grow(values.get_array_memory_size())?;
+        self.reservation
+            .try_resize(values.get_array_memory_size())?;
         let mut columns = rows.columns().to_vec();
         columns[self.column] = values;
         Ok(RecordBatch::try_new(Arc::clone(&self.schema), columns)?)
