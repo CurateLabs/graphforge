@@ -32,7 +32,7 @@
 //!
 //! Telemetry configuration and lifecycle remain Rust-owned and are projected
 //! through [`telemetry`].
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 /// Rust-owned OpenTelemetry-compatible configuration and lifecycle contract.
 pub use graphforge_observability as telemetry;
@@ -140,6 +140,8 @@ use graph_publication::{persist_runtime_catalog, system_time_micros};
 #[cfg(test)]
 mod expanded_generation_test_support;
 mod gsi_profiler;
+#[allow(unsafe_code)]
+mod heap_release;
 #[cfg(feature = "knowledge")]
 mod hypotheses;
 mod import_session;
