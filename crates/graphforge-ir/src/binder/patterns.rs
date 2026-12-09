@@ -49,36 +49,11 @@ impl Binder {
                 existential_depth: s.existential_depth,
                 standalone_call: false,
             };
-            // Relationship isomorphism spans every pattern of one MATCH.
-            let mut match_edges = Vec::new();
-            for (ordinal, pat) in m.patterns.iter().enumerate() {
-                // A pattern that mentions a node the query already binds starts
-                // there, and a path that ends on a second bound node is closed
-                // from that node, so its expansions join to rows that exist
-                // instead of crossing a scan or fanning out to every neighbour
-                // of a meeting node (#1984). `node_vars` also covers a node
-                // carried through `WITH`, whose output variable keeps no
-                // `VarKind`.
-                let planned = anchor::start_from_bound_nodes(
-                    pat,
-                    ordinal,
-                    anchor::Rewrite::HeadAndClosingHops,
-                    |name| {
-                        sub_state
-                            .vars
-                            .get(name)
-                            .is_some_and(|id| sub_state.node_vars.contains_key(id))
-                    },
-                );
-                match planned {
-                    Some(parts) => {
-                        for part in &parts {
-                            self.lower_match_path_pattern(part, &mut match_edges, &mut sub_state);
-                        }
-                    }
-                    None => self.lower_match_path_pattern(pat, &mut match_edges, &mut sub_state),
-                }
-            }
+            self.lower_clause_patterns(
+                &m.patterns,
+                anchor::Rewrite::HeadAndClosingHops,
+                &mut sub_state,
+            );
             anchor::forget_meeting_names(&mut sub_state.vars);
             if let Some(w) = &m.where_clause {
                 self.lower_where(w, &mut sub_state);
@@ -123,34 +98,59 @@ impl Binder {
                 child: Box::new(child),
             });
         } else {
-            // Relationship isomorphism spans every pattern of one MATCH.
-            let mut match_edges = Vec::new();
-            for (ordinal, pat) in m.patterns.iter().enumerate() {
-                // A path that ends on a second bound node is closed from that
-                // node (#1984). Unlike OPTIONAL MATCH, a MATCH keeps the
-                // pattern's first node as the start of its lowering.
-                let planned = anchor::start_from_bound_nodes(
-                    pat,
-                    ordinal,
-                    anchor::Rewrite::ClosingHops,
-                    |name| {
-                        s.vars
-                            .get(name)
-                            .is_some_and(|id| s.node_vars.contains_key(id))
-                    },
-                );
-                match planned {
-                    Some(parts) => {
-                        for part in &parts {
-                            self.lower_match_path_pattern(part, &mut match_edges, s);
-                        }
-                    }
-                    None => self.lower_match_path_pattern(pat, &mut match_edges, s),
-                }
-            }
+            // Unlike OPTIONAL MATCH, a MATCH keeps a head node with an inline
+            // property map, a selective scan, as the start of its lowering.
+            self.lower_clause_patterns(
+                &m.patterns,
+                anchor::Rewrite::UnfilteredHeadAndClosingHops,
+                s,
+            );
             anchor::forget_meeting_names(&mut s.vars);
             if let Some(w) = &m.where_clause {
                 self.lower_where(w, s);
+            }
+        }
+    }
+
+    /// Lower the comma-separated patterns of one MATCH or OPTIONAL MATCH.
+    ///
+    /// A pattern that mentions a bound node is lowered before one that would
+    /// cross a scan with the clause's rows (#2402); see
+    /// [`anchor::next_pattern`]. A pattern that mentions a node the query
+    /// already binds starts there, and a path that ends on a second bound node
+    /// is closed from that node, so its expansions join to rows that exist
+    /// instead of crossing a scan or fanning out to every neighbour of a
+    /// meeting node (#1984). `node_vars` also covers a node carried through
+    /// `WITH`, whose output variable keeps no `VarKind`. Relationship
+    /// isomorphism spans every pattern of the clause.
+    fn lower_clause_patterns(
+        &self,
+        patterns: &[PathPattern],
+        rewrite: anchor::Rewrite,
+        s: &mut BinderState,
+    ) {
+        let is_bound_node = |s: &BinderState, name: &str| {
+            s.vars
+                .get(name)
+                .is_some_and(|id| s.node_vars.contains_key(id))
+        };
+        let mut match_edges = Vec::new();
+        let mut remaining: Vec<usize> = (0..patterns.len()).collect();
+        while !remaining.is_empty() {
+            let ordinal = remaining.remove(anchor::next_pattern(patterns, &remaining, |name| {
+                is_bound_node(s, name)
+            }));
+            let pat = &patterns[ordinal];
+            let planned = anchor::start_from_bound_nodes(pat, ordinal, rewrite, |name| {
+                is_bound_node(s, name)
+            });
+            match planned {
+                Some(parts) => {
+                    for part in &parts {
+                        self.lower_match_path_pattern(part, &mut match_edges, s);
+                    }
+                }
+                None => self.lower_match_path_pattern(pat, &mut match_edges, s),
             }
         }
     }

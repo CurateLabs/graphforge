@@ -260,28 +260,37 @@ fn the_work_follows_the_bound_end_and_not_the_label() {
 
 #[test]
 fn an_unnamed_relationship_returns_the_unreversed_rows() {
+    // A MATCH whose unbound head carries no property map starts at its bound
+    // node in the binder (#2402), so the unnamed relationship is searched from
+    // `x` without an edge list to reverse; the named relationships of the
+    // other tests keep the lowerer's reversal. The rows are checked against
+    // the trails of the graph, and the work against unreachable nodes.
     for partitions in PARTITIONS {
-        let forge = forge(partitions, 0);
         for (min, max) in [(1, 3), (0, 3)] {
-            let (subject, baseline) = pair(
-                BIND_END,
-                &format!("(o:N)-[:E*{min}..{max}]->(x)"),
-                "o.id AS start, x.id AS end",
+            let context = format!("{partitions} partitions, *{min}..{max}");
+            let subject = format!(
+                "{BIND_END} MATCH (o:N)-[:E*{min}..{max}]->(x) RETURN o.id AS start, x.id AS end"
             );
-            let rows = assert_same(
-                &forge,
-                &format!("{partitions} partitions, *{min}..{max}"),
-                &subject,
-                &baseline,
+            let mut work = Vec::new();
+            for bulk in [0, 400] {
+                let forge = forge(partitions, bulk);
+                let (result, snapshot) = demand::capture(|| forge.execute(&subject));
+                let rows = rows(&result.expect(&subject).batches);
+                // One row per trail, so the multiset is the trail count per start.
+                let mut expected: Vec<String> = trails(min, max, END, |_| true)
+                    .iter()
+                    .map(|trail| format!("{},{END}", trail.split(',').next().expect("start")))
+                    .collect();
+                expected.sort();
+                assert!(!expected.is_empty(), "{context}");
+                assert_eq!(rows, expected, "{context}, bulk {bulk}");
+                work.push(hop_work(&snapshot));
+            }
+            assert!(work[0] > 0, "{context}: the expansion did work");
+            assert_eq!(
+                work[0], work[1],
+                "{context}: unreachable nodes must add no expansion work"
             );
-            // One row per trail, so the multiset is the trail count per start.
-            let expected: Vec<String> = trails(min, max, END, |_| true)
-                .iter()
-                .map(|trail| format!("{},{END}", trail.split(',').next().expect("start")))
-                .collect();
-            let mut expected = expected;
-            expected.sort();
-            assert_eq!(rows, expected, "{partitions} partitions, *{min}..{max}");
         }
     }
 }

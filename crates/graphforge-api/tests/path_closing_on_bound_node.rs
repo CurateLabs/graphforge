@@ -879,19 +879,29 @@ fn the_closing_hop_expands_from_the_bound_person_instead_of_from_every_tag() {
         "the halves meet on the tag's identity, not through a nested loop\n{written}"
     );
 
-    // The path as written plans like the two patterns written out by hand.
+    // Written out by hand, the patterns also expand `HAS_INTEREST` once, from
+    // the bound person: it reaches the shared tag in one hop, so it is lowered
+    // before the friend's two-hop pattern, which then closes onto that tag
+    // (#2402).
     assert_eq!(
-        expansions(&written, "HAS_INTEREST"),
-        expansions(&separate, "HAS_INTEREST")
+        expansions(&separate, "HAS_INTEREST").len(),
+        1,
+        "one HAS_INTEREST expansion\n{separate}"
     );
-    assert_eq!(
-        expansions(&written, "HAS_CREATOR"),
-        expansions(&separate, "HAS_CREATOR")
+    assert!(
+        expansions(&separate, "HAS_INTEREST")[0]
+            .starts_with("ExpandExec: rel=HAS_INTEREST, dir=->,"),
+        "the separate patterns start the interest hop at the bound person\n{separate}"
     );
-    assert_eq!(
-        expansions(&written, "HAS_TAG"),
-        expansions(&separate, "HAS_TAG")
-    );
+    // Both start at the bound friend: `(friend)<-[:HAS_CREATOR]-(post)`.
+    for plan in [&written, &separate] {
+        let creators = expansions(plan, "HAS_CREATOR");
+        assert_eq!(creators.len(), 1, "{plan}");
+        assert!(
+            creators[0].starts_with("ExpandExec: rel=HAS_CREATOR, dir=<-,"),
+            "{plan}"
+        );
+    }
 }
 
 /// LDBC SNB Interactive IC7 in miniature: who liked the messages of person 1.
@@ -1011,8 +1021,13 @@ fn a_path_that_closes_after_one_unbound_node_keeps_its_written_direction() {
         "the LIKES hop expands from the message\n{written}"
     );
     assert_eq!(likes, expansions(&separate, "LIKES"));
-    assert_eq!(
-        expansions(&written, "HAS_CREATOR"),
-        expansions(&separate, "HAS_CREATOR")
-    );
+    // Both start at the bound friend: `(friend)<-[:HAS_CREATOR]-(post)`.
+    for plan in [&written, &separate] {
+        let creators = expansions(plan, "HAS_CREATOR");
+        assert_eq!(creators.len(), 1, "{plan}");
+        assert!(
+            creators[0].starts_with("ExpandExec: rel=HAS_CREATOR, dir=<-,"),
+            "{plan}"
+        );
+    }
 }
