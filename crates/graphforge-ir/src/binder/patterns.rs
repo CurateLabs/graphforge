@@ -228,7 +228,18 @@ impl Binder {
                         None => None,
                     };
                     s.builder.push_op_mut(GraphOp::NodeScan { var, ty });
-                    s.node_vars.insert(var, node.labels.first().cloned());
+                    // A bare occurrence of a node adds no label, so it keeps
+                    // the label an earlier occurrence recorded: the order in
+                    // which a clause's patterns lower must not decide which
+                    // label resolves the node's properties.
+                    match node.labels.first() {
+                        Some(label) => {
+                            s.node_vars.insert(var, Some(label.clone()));
+                        }
+                        None => {
+                            s.node_vars.entry(var).or_insert(None);
+                        }
+                    }
                     if node.labels.len() > 1 {
                         let predicate =
                             self.lower_node_label_predicate(var, &node.labels[1..], node.span, s);

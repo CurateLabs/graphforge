@@ -1945,3 +1945,29 @@ fn a_path_with_one_bound_node_at_its_start_is_unchanged() {
         assert_eq!((hops[0].0, hops[1].0), (a, hops[0].1), "{clause}");
     }
 }
+
+#[test]
+fn a_bare_occurrence_keeps_the_label_that_resolves_a_property() {
+    // `Forum` and `Message` both declare `id`, so `m.id` resolves only through
+    // the label `m` carries. Whichever pattern of the clause lowers last, the
+    // bare `(m)` must not erase the `Message` label of the other occurrence.
+    let doc: OntologyDoc = serde_json::from_str(
+        r#"{"ontology_id":"bare-occurrence","version":"1","entity_types":[{"name":"Forum"},{"name":"Message"},{"name":"Thing"}],"relation_types":[{"name":"R","src":"Message","dst":"Thing"},{"name":"S","src":"Message","dst":"Forum"}],"properties":[{"owner":"Forum","name":"id","type":"int64"},{"owner":"Message","name":"id","type":"int64"}]}"#,
+    )
+    .unwrap();
+    let ontology = OntologyCompiler::compile(&doc).unwrap();
+    let binder = Binder::new(
+        Some(OntologyHandle::new(ontology)),
+        Arc::new(Mutex::new(RuntimeCatalog::new())),
+        OntologyMode::Strict,
+    );
+    for query in [
+        "MATCH (f:Forum) MATCH (m)-[:R]->(x), (m:Message)-[:S]->(f) RETURN m.id",
+        "MATCH (f:Forum) MATCH (m:Message)-[:S]->(f), (m)-[:R]->(x) RETURN m.id",
+        "MATCH (f:Forum) MATCH (m:Message)-[:S]->(f) MATCH (m)-[:R]->(x) RETURN m.id",
+    ] {
+        binder
+            .bind(&parse(query).unwrap())
+            .unwrap_or_else(|errors| panic!("{query}: {errors:?}"));
+    }
+}
