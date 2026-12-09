@@ -1436,13 +1436,117 @@ fn optional_match_keeps_patterns_the_rewrite_cannot_reverse() {
     }
 }
 
+/// The scan of the clause's first variable and the variables bound by the
+/// plain MATCH ops of `plan` up to the first scan that introduces nothing.
+fn first_scan(plan: &GraphPlan) -> VarId {
+    plan.ops
+        .iter()
+        .find_map(|op| match op {
+            GraphOp::NodeScan { var, .. } => Some(*var),
+            _ => None,
+        })
+        .expect("the plan scans a node")
+}
+
 #[test]
-fn match_patterns_are_not_reordered() {
-    // Only OPTIONAL MATCH is anchored; a plain MATCH keeps its written order.
+fn match_starts_an_unfiltered_head_at_the_bound_node() {
+    // `(a:Post)<-[:R]-(f)` with `f` bound reads as `(f)-[:R]->(a:Post)`: the
+    // label of `a` filters the hop's rows instead of a scan of every post.
     let plan = bind_plan("MATCH (f:Forum) MATCH (a:Post)<-[:R]-(f) RETURN f, a");
+    let f = first_scan(&plan);
+    assert_eq!(unanchored_scans(&plan.ops, &[]), vec![f], "{:?}", plan.ops);
     let hops = expands(&plan.ops);
     assert_eq!(hops.len(), 1);
-    assert_eq!(hops[0].2, crate::Direction::In);
+    assert_eq!((hops[0].0, hops[0].2), (f, crate::Direction::Out));
+}
+
+#[test]
+fn match_keeps_a_head_with_an_inline_property_map_as_written() {
+    // A property map makes the head a selective scan, which may be cheaper
+    // than every relationship of the bound node, so it stays first.
+    for query in [
+        "MATCH (f:Forum) MATCH (a:Post {id: 1})<-[:R]-(f) RETURN f, a",
+        "MATCH (f:Forum) MATCH (a {id: $id})-[:R]->(b)-[:S]->(f) RETURN f, a",
+    ] {
+        let plan = bind_plan(query);
+        let hops = expands(&plan.ops);
+        assert_ne!(hops[0].0, first_scan(&plan), "{query}: {:?}", plan.ops);
+        assert_eq!(
+            unanchored_scans(&plan.ops, &[]).len(),
+            2,
+            "{query} keeps its head scan: {:?}",
+            plan.ops
+        );
+    }
+}
+
+#[test]
+fn match_lowers_a_pattern_with_a_bound_node_before_one_without() {
+    // The BI17 shape in miniature: `(person)<-..-(message)` mentions no bound
+    // node, `(message)-[:HAS_TAG]->(tag)` mentions the bound tag. The tag hop
+    // is lowered first, from the tag, and the person hop then starts at the
+    // message it bound, so no pattern crosses a scan with the tag row.
+    let plan = bind_plan(
+        "MATCH (tag:Tag {name: 'x'}), \
+         (person:Person)<-[:HAS_CREATOR]-(message)-[:REPLY_OF*0..]->(post:Post), \
+         (message)-[:HAS_TAG]->(tag) \
+         RETURN person, post",
+    );
+    let tag = first_scan(&plan);
+    assert_eq!(
+        unanchored_scans(&plan.ops, &[]),
+        vec![tag],
+        "{:?}",
+        plan.ops
+    );
+    let hops = expands(&plan.ops);
+    assert_eq!(hops.len(), 3, "{:?}", plan.ops);
+    // tag <-[:HAS_TAG]- message, message -[:HAS_CREATOR]-> person,
+    // message -[:REPLY_OF*0..]-> post.
+    assert_eq!((hops[0].0, hops[0].2), (tag, crate::Direction::In));
+    let message = hops[0].1;
+    assert_eq!((hops[1].0, hops[1].2), (message, crate::Direction::Out));
+    assert_eq!((hops[2].0, hops[2].3, hops[2].4), (message, 0, None));
+}
+
+#[test]
+fn match_lowers_first_the_pattern_that_reaches_a_shared_node_in_fewer_hops() {
+    // `forum` and `comment` are bound; both remaining patterns reach `message`.
+    // The reply reaches it in one hop, the membership path in two, so the
+    // reply binds `message` and the membership path then closes onto it.
+    let plan = bind_plan(
+        "MATCH (forum:Forum), (comment:Comment) \
+         MATCH (forum)-[:HAS_MEMBER]->(member)<-[:HAS_CREATOR]-(message), \
+         (comment)-[:REPLY_OF]->(message) \
+         RETURN member, message",
+    );
+    let hops = expands(&plan.ops);
+    assert_eq!(hops.len(), 3, "{:?}", plan.ops);
+    let message = hops[0].1;
+    // The reply hop comes first, from `comment`.
+    assert_eq!(hops[0].2, crate::Direction::Out);
+    assert_ne!(hops[0].0, first_scan(&plan), "{:?}", plan.ops);
+    // The membership path then ends on the bound `message`.
+    assert_eq!(hops[2].1, message, "{:?}", plan.ops);
+}
+
+#[test]
+fn match_patterns_without_a_bound_node_keep_their_written_order() {
+    let plan = bind_plan("MATCH (a:Post)-[:R]->(b), (c:Forum)-[:S]->(d) RETURN a, c");
+    let hops = expands(&plan.ops);
+    assert_eq!(hops.len(), 2);
+    assert_eq!(hops[0].0, first_scan(&plan));
+}
+
+#[test]
+fn match_patterns_keep_their_written_order_when_a_property_reads_a_variable() {
+    // `{k: a.k}` reads `a`, so the pattern binding `a` must stay first.
+    let plan =
+        bind_plan("MATCH (f:Forum) MATCH (a:Post)-[:R]->(b), (c {k: a.k})-[:S]->(f) RETURN a, c");
+    let hops = expands(&plan.ops);
+    assert_eq!(hops.len(), 2);
+    assert_eq!(hops[0].2, crate::Direction::Out);
+    assert_ne!(hops[0].0, first_scan(&plan), "{:?}", plan.ops);
 }
 
 #[test]
@@ -1839,5 +1943,31 @@ fn a_path_with_one_bound_node_at_its_start_is_unchanged() {
         let hops = expands(&ops);
         assert_eq!(hops.len(), 2, "{clause}: {ops:?}");
         assert_eq!((hops[0].0, hops[1].0), (a, hops[0].1), "{clause}");
+    }
+}
+
+#[test]
+fn a_bare_occurrence_keeps_the_label_that_resolves_a_property() {
+    // `Forum` and `Message` both declare `id`, so `m.id` resolves only through
+    // the label `m` carries. Whichever pattern of the clause lowers last, the
+    // bare `(m)` must not erase the `Message` label of the other occurrence.
+    let doc: OntologyDoc = serde_json::from_str(
+        r#"{"ontology_id":"bare-occurrence","version":"1","entity_types":[{"name":"Forum"},{"name":"Message"},{"name":"Thing"}],"relation_types":[{"name":"R","src":"Message","dst":"Thing"},{"name":"S","src":"Message","dst":"Forum"}],"properties":[{"owner":"Forum","name":"id","type":"int64"},{"owner":"Message","name":"id","type":"int64"}]}"#,
+    )
+    .unwrap();
+    let ontology = OntologyCompiler::compile(&doc).unwrap();
+    let binder = Binder::new(
+        Some(OntologyHandle::new(ontology)),
+        Arc::new(Mutex::new(RuntimeCatalog::new())),
+        OntologyMode::Strict,
+    );
+    for query in [
+        "MATCH (f:Forum) MATCH (m)-[:R]->(x), (m:Message)-[:S]->(f) RETURN m.id",
+        "MATCH (f:Forum) MATCH (m:Message)-[:S]->(f), (m)-[:R]->(x) RETURN m.id",
+        "MATCH (f:Forum) MATCH (m:Message)-[:S]->(f) MATCH (m)-[:R]->(x) RETURN m.id",
+    ] {
+        binder
+            .bind(&parse(query).unwrap())
+            .unwrap_or_else(|errors| panic!("{query}: {errors:?}"));
     }
 }

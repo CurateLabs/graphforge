@@ -45,11 +45,15 @@ const MIN_CLOSING_DISTANCE: usize = 6;
 /// How much of a pattern the rewrite may reorder.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Rewrite {
-    /// Split only where a later bound node closes a path (MATCH keeps the
-    /// pattern's first node as the start of the lowering).
-    ClosingHops,
-    /// Also start the lowering at the first bound node when the pattern begins
-    /// with unbound nodes (OPTIONAL MATCH).
+    /// Split where a later bound node closes a path, and start the lowering at
+    /// the first bound node when the unbound nodes before it carry no inline
+    /// property map (MATCH). A head node with a property map is a selective
+    /// scan, which can be cheaper than every relationship of the bound node,
+    /// so such a head keeps its written order.
+    UnfilteredHeadAndClosingHops,
+    /// Start the lowering at the first bound node whenever the pattern begins
+    /// with unbound nodes, and split where a later bound node closes a path
+    /// (OPTIONAL MATCH).
     HeadAndClosingHops,
 }
 
@@ -61,9 +65,13 @@ pub(super) enum Rewrite {
 /// names given to anonymous meeting nodes are unique. The result is the
 /// patterns to lower in order:
 ///
-/// * Head. With [`Rewrite::HeadAndClosingHops`] and unbound nodes before the
-///   first bound node, the head `(n0)..(bound)` is read backwards so that the
-///   lowering starts at the bound node. The head begins with a bare copy of
+/// * Head. With unbound nodes before the first bound node (for
+///   [`Rewrite::UnfilteredHeadAndClosingHops`], unbound nodes without an
+///   inline property map), the head `(n0)..(bound)` is read backwards so that
+///   the lowering starts at the bound node. Written order would scan every
+///   node of the head's first label, cross it with the outer rows and expand
+///   each scanned node, which touches every relationship the reversed head
+///   reads and more. The head begins with a bare copy of
 ///   the bound node when its pattern continues, and that continuation keeps
 ///   the node's own labels and properties.
 /// * Closing hops. A bound node `q` that follows another bound node `p` with
@@ -149,7 +157,16 @@ pub(super) fn start_from_bound_nodes(
         .filter(|pair| pair[1] - pair[0] >= MIN_CLOSING_DISTANCE)
         .map(|pair| pair[1])
         .collect();
-    let head = rewrite == Rewrite::HeadAndClosingHops && first > 0;
+    let head = first > 0
+        && match rewrite {
+            Rewrite::HeadAndClosingHops => true,
+            Rewrite::UnfilteredHeadAndClosingHops => {
+                elements[..first].iter().all(|element| match element {
+                    PathElement::Node(node) => node.properties.is_none(),
+                    PathElement::Rel(_) => true,
+                })
+            }
+        };
     if !head && closing.is_empty() {
         return None;
     }
@@ -282,5 +299,103 @@ fn constant_properties(properties: Option<&Expr>) -> bool {
             .values()
             .all(|value| matches!(value, Expr::Literal(_) | Expr::Param(_))),
         Some(_) => false,
+    }
+}
+
+/// The position in `remaining` of the pattern of a MATCH clause to lower next.
+///
+/// The binder lowers a clause's comma-separated patterns one after another,
+/// and a pattern that mentions no node bound so far lowers as a scan crossed
+/// with every row the clause has produced. When a later pattern does mention a
+/// bound node, lowering it first joins it to the rows that exist, and the
+/// nodes it binds can then anchor the deferred pattern. In
+/// `MATCH (tag:Tag {name: $tag}), (person)<-[:HAS_CREATOR]-(message)-[:REPLY_OF*0..]->(post),
+/// (message)-[:HAS_TAG]->(tag)` the written order expands every person's
+/// messages and their reply chains before the tag hop keeps the few that
+/// carry the tag; lowering `(message)-[:HAS_TAG]->(tag)` first starts at the
+/// tag's own messages.
+///
+/// The candidates are the remaining patterns that mention a bound node, or
+/// every remaining pattern when none does. When two candidates meet at the
+/// same unbound node, the one that reaches it in fewer hops from a bound node
+/// goes first: every hop before the meeting node multiplies the rows, and the
+/// other candidate then closes onto the node it bound instead of fanning out
+/// to every node of its own. In `(forum)<-[:HAS_MEMBER]-(member)<-[:HAS_CREATOR]-(message),
+/// (comment)-[:REPLY_OF]->(message)` with `forum` and `comment` bound, the
+/// written order expands each forum's members' messages; reading the reply
+/// first binds the one message each comment replies to. Otherwise candidates
+/// keep their written order. The rule counts hops, not degrees: no statistics
+/// reach the binder.
+///
+/// The patterns of one MATCH are a conjunction over a shared set of variables
+/// and relationship uniqueness spans the clause whatever the order, so the
+/// order changes where each pattern starts and nothing else. The clause keeps
+/// its written order when any pattern carries an inline property value that is
+/// not a literal or parameter, which could read a variable that the new order
+/// binds later.
+pub(super) fn next_pattern(
+    patterns: &[PathPattern],
+    remaining: &[usize],
+    is_bound_node: impl Fn(&str) -> bool,
+) -> usize {
+    let constant = patterns
+        .iter()
+        .all(|pattern| pattern.elements.iter().all(constant_element_properties));
+    if !constant {
+        return 0;
+    }
+    let anchored: Vec<usize> = (0..remaining.len())
+        .filter(|&position| {
+            node_names(&patterns[remaining[position]]).any(|(_, name)| is_bound_node(name))
+        })
+        .collect();
+    let candidates = if anchored.is_empty() {
+        (0..remaining.len()).collect()
+    } else {
+        anchored
+    };
+    // The fewest hops from a bound node to an unbound node that another
+    // candidate also mentions, per candidate.
+    let meeting_hops = |position: usize| -> Option<usize> {
+        let pattern = &patterns[remaining[position]];
+        let bound: Vec<usize> = node_names(pattern)
+            .filter(|(_, name)| is_bound_node(name))
+            .map(|(index, _)| index)
+            .collect();
+        node_names(pattern)
+            .filter(|(_, name)| !is_bound_node(name))
+            .filter(|(_, name)| {
+                candidates.iter().any(|&other| {
+                    other != position
+                        && node_names(&patterns[remaining[other]]).any(|(_, n)| n == *name)
+                })
+            })
+            .filter_map(|(index, _)| bound.iter().map(|&b| b.abs_diff(index) / 2).min())
+            .min()
+    };
+    // Positions follow the written order, so they break ties.
+    candidates
+        .iter()
+        .copied()
+        .min_by_key(|&position| (meeting_hops(position).unwrap_or(usize::MAX), position))
+        .unwrap_or(0)
+}
+
+/// The element index and name of every named node of `pattern`.
+fn node_names(pattern: &PathPattern) -> impl Iterator<Item = (usize, &str)> {
+    pattern
+        .elements
+        .iter()
+        .enumerate()
+        .filter_map(|(index, element)| match element {
+            PathElement::Node(node) => node.var.as_deref().map(|name| (index, name)),
+            PathElement::Rel(_) => None,
+        })
+}
+
+fn constant_element_properties(element: &PathElement) -> bool {
+    match element {
+        PathElement::Node(node) => constant_properties(node.properties.as_ref()),
+        PathElement::Rel(rel) => constant_properties(rel.properties.as_ref()),
     }
 }
