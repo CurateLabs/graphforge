@@ -113,11 +113,13 @@ checks for the **changed surface**. They do **not** require a release run; see
   (`Rust Tests`: nextest over the workspace, then the custom-harness targets and
   doctests; ADR 0048) plus Cargo fmt/clippy, and also runs
   native filesystem publication/admission tests on
-  `blacksmith-4vcpu-windows-2025`, including the `graphforge-storage`
+  `groundbox-windows-4vcpu`, including the `graphforge-storage`
   project-root lock unit tests that Linux CI cannot execute. `CI Gate`
   aggregates it. There is no macOS lane: macOS minutes cost forty times Linux
   minutes, and the macOS artifacts are built and smoke-tested only by
   `publish.yaml`.
+- Jobs run on fixed-size groundbox.dev runners; see
+  `.github/workflows/README.md` for the runner and cache policy.
 - Repository policy always validates workflow syntax, the classifier, domain
   dependency directions, and license compliance.
 

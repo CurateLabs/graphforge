@@ -30,42 +30,42 @@ Wall-clock targets live in
 `publish.yaml` is the whole release path: one workflow builds, publishes, and
 verifies a release. See `RELEASING.md` and the `publish.yaml` section below.
 
-Linux jobs run on the pinned `blacksmith-4vcpu-ubuntu-2404` image. The CI Gate
-Rust test lane is Cargo with nextest (`Rust Tests`, ADR 0048). It is the only
-Test Suite job that mounts a `target/` sticky disk: one shared volume keyed by
-the toolchain. The job-isolated PR Cargo volumes that #4 retired stay retired. Registry and pnpm dependencies still use
-the colocated cache through upstream `actions/cache@v6` and `actions/setup-node`.
-`publish.yaml` mounts no sticky disk; its build lanes use the colocated
-registry cache. Where a lane does mount a `target/` volume, use a sticky disk,
-not `actions/cache` blobs.
+Jobs run on fixed-size groundbox.dev runners (the `groundbox-dev` GitHub App):
+Linux `groundbox-{4,8,16}vcpu-ubuntu-2404`, Windows Server 2025
+`groundbox-windows-{4,8}vcpu`, and macOS arm64 `groundbox-macos` (12 vCPU). Use
+fixed sizes, never the `groundbox` / `groundbox-auto-*` labels. Every label a
+workflow uses is listed in `.github/actionlint.yaml`. Exceptions stay on
+GitHub-hosted runners: the npm publish job (npm trusted publishing and
+provenance refuse self-hosted runners) and the `ubuntu-24.04-arm` addon lane;
+CodSpeed's `codspeed-macro` runner hosts the walltime storage benchmarks. The
+CI Gate Rust test lane is Cargo with nextest (`Rust Tests`, ADR 0048).
 
-### Blacksmith-first CI storage policy
-
-These rules apply (the earlier GitHub Actions cache-era bans blocked build speed):
+### CI runner and cache policy
 
 | Allowed | Purpose |
 | --- | --- |
-| `useblacksmith/stickydisk` for `target/`, optional `.sccache`, large trees | Persist compile products across runs (~3s mount) |
-| Upstream `actions/cache@v6` for `~/.cargo/registry` + git (and pnpm/uv) | Colocated Blacksmith cache; exact lockfile keys |
-| Local `sccache` with `SCCACHE_DIR` on a sticky disk | Cross-crate compile cache without GHA-backend maturin sccache |
-| Bigger Blacksmith runners for release build cells | Linux 8/16 vCPU; larger macOS/Windows when needed |
+| `Swatinem/rust-cache` for dependency build products | Restores third-party `target/` units; prunes workspace members before saving |
+| Upstream `actions/cache` for `~/.cargo/registry` + git (and pnpm/uv) | Exact lockfile keys; groundbox serves the cache locally on Linux |
+| Larger fixed groundbox sizes for compile-heavy lanes | Linux 8/16 vCPU; Windows 8 vCPU and `groundbox-macos` for release build cells |
 
-| Still forbidden | Why |
+| Forbidden | Why |
 | --- | --- |
-| Putting `target/` into `actions/cache` blobs | Wrong tool — use sticky disks |
-| Maturin-action `sccache: true` (GHA-integrated) | Prefer sticky `SCCACHE_DIR` / sticky `target/` |
+| Blacksmith runners and actions (`useblacksmith/*`) | Retired from CI |
+| Auto-sized `groundbox` / `groundbox-auto-*` labels | Job sizes are pinned so timings and timeouts stay comparable |
+| Putting a whole `target/` (workspace members included) into `actions/cache` | Multi-GB blobs evict every other cache; use `Swatinem/rust-cache` |
+| Maturin-action `sccache: true` (GHA-integrated) | Cache churn without a measured win |
 | Unbounded artifact uploads | Keep consumer-driven retention (`publish.yaml` keeps build artifacts 7 days) |
 
 Every Linux Test Suite job that compiles the workspace (Rust Tests, the
 harness/doc/feature job, the feature boundary, the bindings, and the benchmark
-harness) mounts its own sticky `target/` disk, keyed by job and toolchain. The
-Windows storage job does not. macOS/Windows release build cells use larger
-Blacksmith runners + colocated registry cache.
+harness) restores its own `Swatinem/rust-cache` entry, keyed by job, toolchain,
+and lockfile. Pull-request runs save it; merge-queue runs only restore, since
+no later run can read a merge-group ref's cache. The Windows storage job and the
+`publish.yaml` build lanes use the registry cache only.
 
-macOS runners cost forty times Linux runners per minute (`$0.16` against
-`$0.004` for 4 vCPU), so no recurring workflow uses one. `publish.yaml` builds
-the macOS wheel and addons only on a release tag or a pull request that touches
-the release path.
+macOS runners cost far more per minute than Linux runners, so no recurring
+workflow uses one. `publish.yaml` builds the macOS wheel and addons only on a
+release tag or a pull request that touches the release path.
 
 ## Pull-request contract
 
@@ -81,7 +81,7 @@ the release path.
   `cargo test --workspace --locked`). Rust test data (TCK features, goldens,
   snapshots, fixtures, reference docs) also runs `Rust Tests`. The
   same Rust classification also runs native filesystem publication/admission
-  tests on `blacksmith-4vcpu-windows-2025`, including the project-root lock
+  tests on `groundbox-windows-4vcpu`, including the project-root lock
   tests. The Windows lane also exercises mapped semantic routes, legacy CAS
   translation, reserved-route adjacency/deletion, lazy stream isolation, and full
   and projected portable export/import/reopen through the Rust facade. Linux
@@ -125,7 +125,7 @@ harness tests and the tiny and ownership-growth lifecycle producer against a
 Cargo-built `gf`. When any crate changes, `Windows Storage`
 runs the native project-root lock, exact filesystem primitive, NTFS admission,
 and real publication-kill/fault-oracle cross-checks on
-`blacksmith-4vcpu-windows-2025`. Linux executes the same storage unit suite
+`groundbox-windows-4vcpu`. Linux executes the same storage unit suite
 through `Rust Tests`. These platform jobs record actual subprocess/handle
 observations; the simulator does not stand in for native evidence.
 

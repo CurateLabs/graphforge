@@ -15,7 +15,7 @@ concurrency:
 jobs:
   fuzz:
     name: Fuzz (daily)
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: groundbox-4vcpu-ubuntu-2404
     timeout-minutes: 45
     # cargo-fuzz needs nightly + a sanitizer runtime, so the targets live in a
     # standalone crate outside the pinned-stable workspace. See fuzz/README.md.
@@ -36,11 +36,13 @@ jobs:
           # is incompatible with the dynamically linked ASan runtime.
           targets: x86_64-unknown-linux-gnu
 
-      - name: Mount fuzz build disk
-        uses: useblacksmith/stickydisk@3f6be1451e3cad893b778bc93495c80452a5da26 # v1.7.2
+      # Dependency build products of the standalone fuzz crate; rust-cache
+      # prunes the crate's own artifacts before saving.
+      - name: Cache fuzz dependency builds
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: ${{ github.repository }}-daily-fuzz-${{ hashFiles('fuzz/Cargo.toml', '**/Cargo.lock') }}-target-v1
-          path: fuzz/target
+          shared-key: daily-fuzz
+          workspaces: fuzz -> target
 
       - name: Cache Cargo registry
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
