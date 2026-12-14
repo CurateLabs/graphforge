@@ -26,7 +26,7 @@ concurrency:
 jobs:
   certify:
     name: Seeded durability/isolation certification
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 50
     env:
       CARGO_INCREMENTAL: 0
@@ -35,7 +35,7 @@ jobs:
       GF_CERT_SEED: "7560"
       GF_CERT_HISTORIES: ${{ github.event.inputs.histories || '64' }}
       GF_CERT_OPS: ${{ github.event.inputs.ops || '32' }}
-      GRAPHFORGE_CERT_RUNNER: blacksmith-4vcpu-ubuntu-2404
+      GRAPHFORGE_CERT_RUNNER: ubuntu-24.04
       GRAPHFORGE_CERT_FILESYSTEM_CLASS: hosted-linux-filesystem
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

@@ -19,6 +19,12 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
+  # Bound build/test concurrency to the free hosted runner's 16 GB RAM.
+  CARGO_BUILD_JOBS: 2
+  NEXTEST_TEST_THREADS: 2
+  RUST_TEST_THREADS: 2
+  PYTEST_WORKERS: 2
+  PYTHON_BINDING_WORKERS: 2
   CARGO_INCREMENTAL: 0
   CARGO_PROFILE_DEV_DEBUG: 0
   CARGO_PROFILE_TEST_DEBUG: 0
@@ -26,7 +32,7 @@ env:
 jobs:
   changes:
     name: Classify Changes
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
       code: ${{ steps.filter.outputs.code }}
@@ -41,6 +47,8 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+      - uses: ./.github/actions/prepare-linux-runner
+        if: runner.os == 'Linux'
 
       # Prose-only changes skip the build lanes; a workflow change runs every
       # lane. Everything else is a plain path match. Prose means documentation
@@ -79,12 +87,14 @@ jobs:
   # indexes, which only prose changes can break.
   lint:
     name: Lint
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     needs: changes
     timeout-minutes: 20
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/prepare-linux-runner
+        if: runner.os == 'Linux'
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # master
         with:
@@ -151,24 +161,17 @@ jobs:
     # Dev/test profiles keep debug assertions and overflow checks on; do not
     # switch this lane to a release profile.
     name: Rust Tests
-    runs-on: blacksmith-16vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    timeout-minutes: 45
+    timeout-minutes: 120
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/prepare-linux-runner
+        if: runner.os == 'Linux'
       - name: Prepare native test temporary storage
         run: python3 scripts/test_environment.py --github-env "$GITHUB_ENV"
-
-      # Shared warm target/ volume. Cargo fingerprints every unit, so a stale
-      # artifact is rebuilt rather than trusted; the key moves with the
-      # toolchain so a compiler bump starts from an empty volume.
-      - name: Mount sticky target/ disk
-        uses: useblacksmith/stickydisk@3f6be1451e3cad893b778bc93495c80452a5da26 # v1.7.2
-        with:
-          key: ${{ github.repository }}-rust-tests-rust-1.96.0-target-v2
-          path: target
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # master
@@ -198,20 +201,17 @@ jobs:
   # beside Rust Tests rather than lengthening it.
   rust-extras:
     name: Rust Harness, Doc, and Feature Tests
-    runs-on: blacksmith-8vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    timeout-minutes: 45
+    timeout-minutes: 120
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/prepare-linux-runner
+        if: runner.os == 'Linux'
       - name: Prepare native test temporary storage
         run: python3 scripts/test_environment.py --github-env "$GITHUB_ENV"
-      - name: Mount sticky target/ disk
-        uses: useblacksmith/stickydisk@3f6be1451e3cad893b778bc93495c80452a5da26 # v1.7.2
-        with:
-          key: ${{ github.repository }}-rust-extras-rust-1.96.0-target-v1
-          path: target
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # master
         with:
@@ -255,20 +255,17 @@ jobs:
   # they compile different code, so they build and test on their own.
   feature-boundary:
     name: API and Executor Feature Boundary
-    runs-on: blacksmith-8vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    timeout-minutes: 30
+    timeout-minutes: 90
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/prepare-linux-runner
+        if: runner.os == 'Linux'
       - name: Prepare native test temporary storage
         run: python3 scripts/test_environment.py --github-env "$GITHUB_ENV"
-      - name: Mount sticky target/ disk
-        uses: useblacksmith/stickydisk@3f6be1451e3cad893b778bc93495c80452a5da26 # v1.7.2
-        with:
-          key: ${{ github.repository }}-feature-boundary-rust-1.96.0-target-v1
-          path: target
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # master
         with:
@@ -302,16 +299,18 @@ jobs:
   # here. The lists name the platform-sensitive tests.
   windows-storage:
     name: Windows Storage
-    runs-on: blacksmith-4vcpu-windows-2025
+    runs-on: windows-2025
     needs: changes
     if: needs.changes.outputs.platform == 'true'
-    timeout-minutes: 45
+    timeout-minutes: 120
     defaults:
       run:
         shell: bash
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/prepare-linux-runner
+        if: runner.os == 'Linux'
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # master
         with:
@@ -389,20 +388,17 @@ jobs:
   # binding bug or a Rust bug the Rust lane missed; either blocks the merge.
   bindings:
     name: Python and Node Bindings
-    runs-on: blacksmith-8vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    timeout-minutes: 45
+    timeout-minutes: 120
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/prepare-linux-runner
+        if: runner.os == 'Linux'
       - name: Prepare native test temporary storage
         run: python3 scripts/test_environment.py --github-env "$GITHUB_ENV"
-      - name: Mount sticky target/ disk
-        uses: useblacksmith/stickydisk@3f6be1451e3cad893b778bc93495c80452a5da26 # v1.7.2
-        with:
-          key: ${{ github.repository }}-bindings-rust-1.96.0-target-v2
-          path: target
 
       - name: Install uv
         uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
@@ -551,25 +547,17 @@ jobs:
   # runners build against graphforge-api, so the lane follows crate changes.
   benchmarks:
     name: Benchmark Harness
-    runs-on: blacksmith-8vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     needs: changes
     if: needs.changes.outputs.benchmarks == 'true'
-    timeout-minutes: 45
+    timeout-minutes: 120
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/prepare-linux-runner
+        if: runner.os == 'Linux'
       - name: Prepare native test temporary storage
         run: python3 scripts/test_environment.py --github-env "$GITHUB_ENV"
-      - name: Mount sticky target/ disk
-        uses: useblacksmith/stickydisk@3f6be1451e3cad893b778bc93495c80452a5da26 # v1.7.2
-        with:
-          key: ${{ github.repository }}-benchmarks-rust-1.96.0-target-v1
-          path: target
-      - name: Mount sticky benchmarks/target/ disk
-        uses: useblacksmith/stickydisk@3f6be1451e3cad893b778bc93495c80452a5da26 # v1.7.2
-        with:
-          key: ${{ github.repository }}-benchmarks-rust-1.96.0-benchmarks-target-v1
-          path: benchmarks/target
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # master
         with:
@@ -640,16 +628,17 @@ jobs:
             --generator benchmarks/target/debug/graphforge-benchmark-graph500-generator \
             --workspace-root "$RUNNER_TEMP"
 
-
   agent-skills:
     name: Agent Skills
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     needs: changes
     timeout-minutes: 15
     if: needs.changes.outputs.agent_skills == 'true'
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/prepare-linux-runner
+        if: runner.os == 'Linux'
       - name: Install pnpm
         uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
       - name: Set up Node
@@ -670,13 +659,15 @@ jobs:
 
   pulumi-static:
     name: Pulumi Static Validation
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     needs: changes
     timeout-minutes: 20
     if: needs.changes.outputs.pulumi == 'true'
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/prepare-linux-runner
+        if: runner.os == 'Linux'
       - name: Set up Node
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -719,13 +710,15 @@ jobs:
 
   terraform-static:
     name: Terraform Static Validation
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     needs: changes
     timeout-minutes: 20
     if: needs.changes.outputs.terraform == 'true'
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/prepare-linux-runner
+        if: runner.os == 'Linux'
       - name: Set up Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
@@ -758,7 +751,7 @@ jobs:
   # that ran must have passed.
   ci-gate:
     name: CI Gate
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     if: always()
     timeout-minutes: 5
     needs:
