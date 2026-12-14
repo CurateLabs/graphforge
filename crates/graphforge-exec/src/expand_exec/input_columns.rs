@@ -247,3 +247,63 @@ pub(super) fn output_batch_rows(
         .max(1);
     (super::EXPAND_BATCH_INPUT_BYTES / row_bytes).clamp(1, super::EXPAND_BATCH_MAX_ROWS)
 }
+
+/// Charge the input batch the traversal holds while it expands its seeds, and
+/// return the batch it holds with the bytes charged for it.
+///
+/// A batch whose rows use at least half of the buffers it references is held
+/// as it came and charged at those buffers. A sparser one is a slice of a larger
+/// batch its producer still owns and charges: DataFusion 56's hash aggregate
+/// emits its whole output as `batch_size` slices of one batch, so a 1,024-row
+/// slice of the distinct seeds of 65,536 nodes references all 7.9 MiB of them
+/// (#2392). Charging those buffers again for every slice counted the
+/// producer's memory twice. Such a batch is copied into buffers of its own
+/// length instead and the source handle dropped, so the traversal holds only
+/// the copy: the copy's pinned take envelope is charged before it is
+/// allocated, then the charge is set to the copy's size. The single hop
+/// compacts its held input the same way (#2353).
+pub(super) fn admit_input(
+    reservation: &mut crate::chunked_reservation::ChunkedReservation,
+    input: RecordBatch,
+) -> Result<(RecordBatch, usize), GfError> {
+    let referenced = input.get_array_memory_size();
+    let used = input.columns().iter().try_fold(0usize, |bytes, column| {
+        column
+            .to_data()
+            .get_slice_memory_size()
+            .map(|column| bytes.saturating_add(column))
+            .map_err(|error| GfError::Execution(error.to_string()))
+    })?;
+    if input.num_rows() == 0 || used.saturating_mul(2) >= referenced {
+        super::grow_reservation(reservation, referenced)?;
+        return Ok((input, referenced));
+    }
+    let rows = u32::try_from(input.num_rows())
+        .map_err(|_| GfError::Execution("VarLenExpand input batch exceeds u32 rows".into()))?;
+    let indices = UInt32Array::from_iter_values(0..rows);
+    let envelope = input.columns().iter().try_fold(
+        arrow::array::Array::get_array_memory_size(&indices),
+        |bytes, column| {
+            crate::row_exec::hop_take_bytes(column.as_ref(), &indices)
+                .map(|column| bytes.saturating_add(column))
+                .map_err(GfError::from_execution_error)
+        },
+    )?;
+    super::grow_reservation(reservation, envelope)?;
+    let compact = arrow::compute::take_record_batch(&input, &indices).map_err(|error| {
+        reservation.shrink(envelope);
+        GfError::Execution(error.to_string())
+    })?;
+    drop(indices);
+    drop(input);
+    let held = compact.get_array_memory_size();
+    if held <= envelope {
+        reservation.shrink(envelope - held);
+    } else {
+        reservation.shrink(envelope);
+        return Err(GfError::Execution(format!(
+            "VarLenExpand input copy of {held} bytes exceeded its admitted {envelope}"
+        )));
+    }
+    Ok((compact, held))
+}
