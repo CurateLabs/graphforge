@@ -42,7 +42,8 @@ one after another. The corrected measurement is on #1618.
 ## Measurements
 
 All times are on `blacksmith-4vcpu-ubuntu-2404`, the Bazel lane's runner
-class. The results tables and run ids are on #1618. The Cargo side comes from
+class at the time; CI has since moved to Groundbox (#2417) and these times were
+not re-measured there. The results tables and run ids are on #1618. The Cargo side comes from
 a dispatch-only harness, `.github/workflows/build-lane-measurement.yml`, with a
 `runner` input of `cargo-test` or `nextest`. It was retired after the comparison
 (#1663); its method and input digests are in

@@ -70,7 +70,7 @@ aggregate CI signals.
 | Scale-limit shape regression       | Materialization ratio gate fail             | Medium   | Execution owners      | Investigate adjacency/fetch path; update docs if limits change        |
 
 There is no hosted ops dashboard product; CI and release artifacts are the shared “dashboard.”
-Blacksmith Cache UI: https://app.blacksmith.sh/cache.
+CI runners and their caches: Groundbox (https://groundbox.dev/docs/ci).
 
 ## Privacy and safety
 

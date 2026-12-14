@@ -472,7 +472,7 @@ The frozen pre-M6 comparison commit is
 before the #777 replay merge. The walltime host contract is CodSpeed's
 `codspeed-macro` ARM64 runner, Rust 1.96.0, `storage_io` fixture v1, and
 CodSpeed walltime mode. The scheduled memory fallback remains a separately
-labelled Blacksmith diagnostic and uploads `/usr/bin/time -v` peak-resident
+labelled Groundbox diagnostic and uploads `/usr/bin/time -v` peak-resident
 output for replay and spill/compaction, named with the exact head SHA.
 Certification #756 records the
 base/head SHAs, result URLs or artifact IDs, benchmark mode and any accepted
