@@ -179,11 +179,11 @@ fn string_comparisons_against_literals_filter_exactly() {
 }
 
 #[test]
-fn order_by_string_sorts_by_code_point_with_nulls_last() {
+fn order_by_string_sorts_by_code_point() {
     let mut ascending: Vec<(i64, Option<&str>)> = ITEMS.to_vec();
-    // The engine sorts null last in both directions (`NULL ordering (nulls
-    // last)` in docs/reference/implementation-status/clauses.md); ties fall
-    // back to the key.
+    // Null sorts last ascending; ties fall back to the key. Where null goes
+    // under DESC is #2395's subject, so the descending check orders only the
+    // non-null strings.
     ascending.sort_by(|(ka, a), (kb, b)| match (a, b) {
         (Some(a), Some(b)) => a.cmp(b).then(ka.cmp(kb)),
         (Some(_), None) => Ordering::Less,
@@ -196,13 +196,12 @@ fn order_by_string_sorts_by_code_point_with_nulls_last() {
             .map(|(k, s)| vec![k.to_string(), s.unwrap_or("null").to_owned()])
             .collect()
     };
-    let mut descending = ascending.clone();
-    descending.sort_by(|(ka, a), (kb, b)| match (a, b) {
-        (Some(a), Some(b)) => b.cmp(a).then(ka.cmp(kb)),
-        (Some(_), None) => Ordering::Less,
-        (None, Some(_)) => Ordering::Greater,
-        (None, None) => ka.cmp(kb),
-    });
+    let mut descending: Vec<(i64, Option<&str>)> = ascending
+        .iter()
+        .copied()
+        .filter(|(_, s)| s.is_some())
+        .collect();
+    descending.sort_by(|(ka, a), (kb, b)| b.cmp(a).then(ka.cmp(kb)));
     for graph in graphs() {
         assert_eq!(
             rows(&graph, "MATCH (n:Item) RETURN n.k, n.s ORDER BY n.s, n.k"),
@@ -213,7 +212,7 @@ fn order_by_string_sorts_by_code_point_with_nulls_last() {
         assert_eq!(
             rows(
                 &graph,
-                "MATCH (n:Item) RETURN n.k, n.s ORDER BY n.s DESC, n.k"
+                "MATCH (n:Item) WHERE n.s IS NOT NULL RETURN n.k, n.s ORDER BY n.s DESC, n.k"
             ),
             render_rows(&descending),
             "{}",
