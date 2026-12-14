@@ -9,6 +9,19 @@ use super::{NODE_BYTES, add, mul, offset_limit, refused};
 /// One (source, row) selection, visited in order without materializing it.
 type Visit<'a> = dyn Fn(&mut dyn FnMut(usize, usize) -> Result<()>) -> Result<()> + 'a;
 
+/// Array nodes in one value of `data_type`: itself and every nested child.
+fn nodes(data_type: &DataType) -> Result<usize> {
+    match data_type {
+        DataType::Struct(fields) => fields
+            .iter()
+            .try_fold(1, |n, field| add(n, nodes(field.data_type())?)),
+        DataType::List(field) | DataType::LargeList(field) | DataType::FixedSizeList(field, _) => {
+            add(1, nodes(field.data_type())?)
+        }
+        _ => Ok(1),
+    }
+}
+
 /// Per-source handles of every recursive node: the kernel's downcast vectors,
 /// child source vectors and, for the MutableArrayData fallback, one cloned
 /// ArrayData each. The caller admits these before computing [`bytes`], whose
@@ -17,17 +30,6 @@ pub(in crate::row_exec::optional_memory) fn handles(
     data_type: &DataType,
     sources: usize,
 ) -> Result<usize> {
-    fn nodes(data_type: &DataType) -> Result<usize> {
-        match data_type {
-            DataType::Struct(fields) => fields
-                .iter()
-                .try_fold(1, |n, field| add(n, nodes(field.data_type())?)),
-            DataType::List(field)
-            | DataType::LargeList(field)
-            | DataType::FixedSizeList(field, _) => add(1, nodes(field.data_type())?),
-            _ => Ok(1),
-        }
-    }
     mul(
         nodes(data_type)?,
         mul(sources, add(std::mem::size_of::<ArrayData>(), 64)?)?,
@@ -62,8 +64,9 @@ fn node(sources: &[&dyn Array], rows: usize, visit: &Visit<'_>) -> Result<usize>
         .first()
         .ok_or_else(|| refused("interleave requires a source"))?;
     if rows == 0 {
-        // `new_empty_array`: typed metadata, no data-scaled payload.
-        return Ok(NODE_BYTES);
+        // `new_empty_array`: typed metadata and no data-scaled payload, but one
+        // node with its small buffers for itself and every nested child.
+        return mul(NODE_BYTES, nodes(first.data_type())?);
     }
     let values = match first.data_type() {
         DataType::Null => 0,
@@ -301,6 +304,42 @@ mod tests {
             }
             assert!(super::bytes(&refs, &[(1, 0)]).is_err(), "empty source row");
             assert!(super::bytes(&refs, &[(5, 0)]).is_err(), "missing source");
+        }
+    }
+
+    /// A wide struct, directly and as the child of lists the window selects
+    /// only empty ones of: an empty result still builds every child node.
+    #[test]
+    fn interleave_envelope_covers_empty_wide_and_nested_children() {
+        let fields: Vec<(Arc<Field>, ArrayRef)> = (0..48)
+            .map(|field| {
+                (
+                    Arc::new(Field::new(format!("f{field}"), DataType::Utf8, true)),
+                    Arc::new(text(8)) as ArrayRef,
+                )
+            })
+            .collect();
+        let wide = StructArray::from(fields);
+        let lists = ListArray::new(
+            Arc::new(Field::new_list_field(wide.data_type().clone(), false)),
+            OffsetBuffer::from_lengths([0, 8, 0]),
+            Arc::new(wide.clone()),
+            None,
+        );
+        for array in [Arc::new(wide) as ArrayRef, Arc::new(lists) as ArrayRef] {
+            let sources = [array.clone(), new_null_array(array.data_type(), 1)];
+            let refs: Vec<&dyn Array> = sources.iter().map(AsRef::as_ref).collect();
+            for window in [&[][..], &[(0, 0), (0, 2)][..]] {
+                let output = arrow::compute::interleave(&refs, window).unwrap();
+                let charged = super::bytes(&refs, window).unwrap();
+                assert!(
+                    charged >= output.get_array_memory_size(),
+                    "{}: {} rows charged {charged} below {}",
+                    array.data_type(),
+                    window.len(),
+                    output.get_array_memory_size()
+                );
+            }
         }
     }
 }
