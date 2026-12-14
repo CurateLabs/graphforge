@@ -26,7 +26,7 @@ impl Mapper<'_> {
         batch: RecordBatch,
         budget: &Budget,
     ) -> Result<Option<RecordBatch>> {
-        let work = budget.index(&batch, self.outer, self.keys, true)?;
+        let work = budget.index(std::slice::from_ref(&batch), self.outer, self.keys, true)?;
         let required = add(self.rows.len(), batch.num_rows())?;
         u32::try_from(required.saturating_sub(1)).map_err(|_| refused("row index exceeds u32"))?;
         if required > self.rows.capacity() {

@@ -1599,3 +1599,93 @@ async fn optional_dictionary_alias_output_cancellation_releases_sources_and_disp
         .unwrap();
     assert!(seed.rows.as_ref().unwrap().get().is_none());
 }
+
+#[tokio::test]
+async fn optional_join_holds_one_copy_of_a_many_batch_inner_side_plus_its_window() {
+    use datafusion_datasource::memory::MemorySourceConfig;
+    // #2425: 128 inner batches all match the one outer row. The join reads them
+    // in place; a concatenated copy would charge the whole inner side again.
+    let outer = vec![batch(1, 8)];
+    let inner: Vec<_> = (0..128).map(|_| batch(64, 1024)).collect();
+    let inner_bytes: usize = inner.iter().map(RecordBatch::get_array_memory_size).sum();
+    let inner_rows = 128 * 64;
+    let outer_schema = outer[0].schema();
+    let inner_schema = inner[0].schema();
+    let mut fields: Vec<_> = outer_schema.fields().iter().cloned().collect();
+    fields.push(Arc::new(Field::new("inner_payload", DataType::Utf8, true)));
+    let cfg = OptionalConfig {
+        join_keys: vec![(0, 0)],
+        inner_keep_idx: vec![1],
+        null_safe_keys: false,
+        out_schema: Arc::new(Schema::new(fields)),
+        outer_schema: outer_schema.clone(),
+        inner_schema: inner_schema.clone(),
+    };
+    let (session, pool) = context(64 * MIB);
+    let budget = optional_memory::Budget::new(&session.task_ctx());
+    let source = MemorySourceConfig::try_new_exec(&[outer.clone()], outer_schema, None).unwrap();
+    let collected_outer = budget.collect(source, session.task_ctx()).await.unwrap();
+    let source = MemorySourceConfig::try_new_exec(&[inner.clone()], inner_schema, None).unwrap();
+    let collected_inner = budget.collect(source, session.task_ctx()).await.unwrap();
+    let held = pool.reserved();
+    assert!(held >= inner_bytes);
+    let peak = pool.peak_gauge();
+    peak.store(held, Ordering::Relaxed);
+    let mut joined =
+        optional_memory::join(&cfg, collected_outer, collected_inner, &budget).unwrap();
+    let expected = "x".repeat(1024);
+    let (mut rows, mut largest) = (0, 0);
+    while let Some(batch) = joined.next(&budget, 256).unwrap() {
+        let values = batch.column(2).as_string::<i32>();
+        assert!(values.iter().all(|value| value == Some(expected.as_str())));
+        let bytes = optional_memory::batch_bytes(&batch).unwrap();
+        largest = largest.max(bytes);
+        rows += batch.num_rows();
+        budget.release(bytes);
+    }
+    assert_eq!(rows, inner_rows);
+    // Beyond the collected inputs: one output window (its envelope and the
+    // window itself), plus per-row index and take bookkeeping. No term
+    // scales with the inner side's bytes.
+    let allowance = 2 * largest + 64 * inner_rows;
+    assert!(
+        allowance < inner_bytes / 4,
+        "the bound must exclude a second inner copy"
+    );
+    let join_peak = peak.load(Ordering::Relaxed) - held;
+    assert!(
+        join_peak <= allowance,
+        "join peak {join_peak} exceeds one window {largest} and bookkeeping ({allowance})"
+    );
+    drop(joined);
+    drop(budget);
+    assert_eq!(pool.reserved(), 0);
+
+    // The whole node fits a pool with room for one inner copy and 256-row
+    // output windows, not two inner copies.
+    let pool = Arc::new(crate::query_pool::QueryMemoryPool::new(
+        inner_bytes + 3 * MIB,
+    ));
+    let shared: Arc<dyn MemoryPool> = pool.clone();
+    let runtime = RuntimeEnvBuilder::new()
+        .with_memory_pool(shared)
+        .build_arc()
+        .unwrap();
+    let session =
+        SessionContext::new_with_config_rt(SessionConfig::new().with_batch_size(256), runtime);
+    let output = collect(optional(outer, inner), session.task_ctx())
+        .await
+        .unwrap();
+    assert_eq!(
+        output.iter().map(RecordBatch::num_rows).sum::<usize>(),
+        inner_rows
+    );
+    assert!(output.iter().all(|batch| {
+        batch
+            .column(2)
+            .as_string::<i32>()
+            .iter()
+            .all(|value| value == Some(expected.as_str()))
+    }));
+    assert_eq!(pool.reserved(), 0);
+}

@@ -160,7 +160,12 @@ impl Dictionary {
         outer: KeySource<'_>,
         budget: &Budget,
     ) -> Result<bool> {
-        let work = budget.index(batch, &self.authority, &self.keys, true)?;
+        let work = budget.index(
+            std::slice::from_ref(batch),
+            &self.authority,
+            &self.keys,
+            true,
+        )?;
         let candidate_work =
             budget.probe_index(batch, outer.batch, outer.columns, &self.probe_keys)?;
         let required = add(self.rows.len(), batch.num_rows())?;
