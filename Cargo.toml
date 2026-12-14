@@ -81,8 +81,8 @@ logos = "0.16"
 pyo3 = { version = "0.29" }
 
 # Node binding
-napi = { version = "3", features = ["napi9", "async"] }
-napi-derive = "3"
+napi = { version = "3.17", features = ["napi9", "async"] }
+napi-derive = "3.8"
 napi-build = "2"
 
 # CLI

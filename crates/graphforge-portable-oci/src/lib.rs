@@ -842,9 +842,12 @@ struct IdleTransport<T> {
 impl<T> IdleTransport<T> {
     fn capped(&self, timeout: NextTimeout) -> NextTimeout {
         if timeout.after.is_not_happening() || *timeout.after > self.idle {
+            // Keep ureq's per-read and per-write limits: the transport doing
+            // the I/O applies them (`NextTimeout::for_read`/`for_write`), not
+            // this forwarding layer.
             NextTimeout {
                 after: WaitDuration::Exact(self.idle),
-                reason: timeout.reason,
+                ..timeout
             }
         } else {
             timeout

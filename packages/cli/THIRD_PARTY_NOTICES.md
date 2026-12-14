@@ -17,11 +17,11 @@ python3 scripts/generate_third_party_notices.py
 
 ## License overview
 
-- Apache License 2.0 (402)
-- MIT License (94)
-- Unicode License v3 (21)
-- BSD 3-Clause "New" or "Revised" License (10)
-- ISC License (4)
+- Apache License 2.0 (406)
+- MIT License (95)
+- Unicode License v3 (22)
+- BSD 3-Clause "New" or "Revised" License (11)
+- ISC License (5)
 - zlib License (3)
 - BSD 2-Clause "Simplified" License (2)
 - BSD Zero Clause License (1)
@@ -463,7 +463,7 @@ Used by:
 - nohash-hasher 0.2.0
 - static_assertions 1.1.0
 - tinyvec 1.12.0
-- ureq-proto 0.6.3
+- ureq-proto 0.7.2
 - utf8_iter 1.0.4
 - zeroize 1.9.0
 
@@ -1844,11 +1844,13 @@ Used by:
 - windows-future 0.3.2
 - windows-implement 0.60.2
 - windows-interface 0.59.3
+- windows-link 0.101.0
 - windows-link 0.2.1
 - windows-numerics 0.3.1
 - windows-result 0.1.2
 - windows-result 0.4.1
 - windows-strings 0.5.1
+- windows-sys 0.101.0
 - windows-sys 0.52.0
 - windows-sys 0.59.0
 - windows-sys 0.60.2
@@ -2927,7 +2929,7 @@ Used by:
 ## Apache License 2.0
 
 Used by:
-- ureq 3.4.2
+- ureq 3.6.0
 
 ```
                                  Apache License
@@ -3138,10 +3140,13 @@ Used by:
 ## Apache License 2.0
 
 Used by:
-- clap 4.6.7
-- clap_builder 4.6.7
-- clap_derive 4.6.7
-- toml_writer 1.1.3+spec-1.1.0
+- clap 4.6.10
+- clap_builder 4.6.10
+- clap_derive 4.6.9
+- toml_datetime 1.1.3+spec-1.1.0
+- toml_edit 0.25.21+spec-1.1.0
+- toml_parser 1.1.7+spec-1.1.0
+- toml_writer 1.2.0+spec-1.1.0
 
 ```
                                  Apache License
@@ -3570,14 +3575,11 @@ Used by:
 - anstyle-wincon 3.0.11
 - clap_lex 1.1.0
 - colorchoice 1.0.5
-- crc32fast 1.5.2
+- crc32fast 1.5.6
 - hex 0.4.3
 - humantime 2.3.0
 - is_terminal_polyfill 1.70.2
 - once_cell_polyfill 1.70.2
-- toml_datetime 1.1.1+spec-1.1.0
-- toml_edit 0.25.13+spec-1.1.0
-- toml_parser 1.1.3+spec-1.1.0
 
 ```
                                  Apache License
@@ -4419,7 +4421,7 @@ limitations under the License.
 ## Apache License 2.0
 
 Used by:
-- ctrlc 3.5.2
+- ctrlc 3.5.4
 
 ```
                               Apache License
@@ -6342,6 +6344,7 @@ Used by:
 - bzip2 0.6.1
 - cc 1.2.63
 - cfg-if 1.0.4
+- cmake 0.1.58
 - compression-codecs 0.4.38
 - compression-core 0.4.32
 - concurrent-queue 2.5.0
@@ -6364,9 +6367,9 @@ Used by:
 - fixedbitset 0.5.7
 - flate2 1.1.9
 - fnv 1.0.7
-- form_urlencoded 1.2.2
+- form_urlencoded 1.2.3
 - fs4 0.13.1
-- fs4 1.1.0
+- fs4 1.1.1
 - futures-lite 2.6.1
 - glob 0.3.3
 - hashbrown 0.14.5
@@ -6418,12 +6421,11 @@ Used by:
 - regex 1.12.3
 - regex-automata 0.4.14
 - regex-syntax 0.8.10
-- ring 0.17.14
-- roxmltree 0.21.1
+- roxmltree 0.21.2
 - rustc_version 0.4.1
 - rustix 0.38.44
-- rustix 1.1.5
-- rustls 0.23.42
+- rustix 1.1.6
+- rustls 0.23.49
 - scopeguard 1.2.0
 - secret-service 4.0.0
 - security-framework 2.11.1
@@ -6437,11 +6439,11 @@ Used by:
 - stacker 0.1.24
 - tempfile 3.27.0
 - threadpool 1.8.1
-- unicode-normalization 0.1.25
+- unicode-normalization 0.1.26
 - unicode-segmentation 1.13.2
 - unicode-width 0.2.2
-- url 2.5.8
-- uuid 1.28.0
+- url 2.5.9
+- uuid 1.29.3
 - version_check 0.9.5
 - wasi 0.11.1+wasi-snapshot-preview1
 - wasip2 1.0.3+wasi-0.2.9
@@ -6671,7 +6673,7 @@ Used by:
 - lexical-write-float 1.0.6
 - lexical-write-integer 1.0.6
 - minimal-lexical 0.2.1
-- spdx 0.13.4
+- spdx 0.13.8
 
 ```
                               Apache License
@@ -7113,7 +7115,7 @@ Used by:
 - md-5 0.11.0
 - sha1 0.10.7
 - sha2 0.10.9
-- sha2 0.11.0
+- sha2 0.11.3
 
 ```
                               Apache License
@@ -8527,14 +8529,16 @@ Apache License
 Used by:
 - allocator-api2 0.2.21
 - android_system_properties 0.1.5
-- anyhow 1.0.104
+- anyhow 1.0.105
 - async-trait 0.1.92
+- aws-lc-sys 0.48.0
 - blake3 1.8.5
 - bon 3.9.3
 - bon-macros 3.9.3
 - constant_time_eq 0.4.2
 - datasketches 0.2.0
 - dispatch2 0.3.1
+- dunce 1.0.5
 - erased-serde 0.4.10
 - fdeflate 0.3.7
 - flatbuffers 25.12.19
@@ -8555,13 +8559,13 @@ Used by:
 - pin-project-lite 0.2.17
 - portable-atomic 1.13.1
 - prettyplease 0.2.37
-- proc-macro2 1.0.106
+- proc-macro2 1.0.107
 - pyo3 0.29.3
 - pyo3-build-config 0.29.3
 - pyo3-ffi 0.29.3
 - pyo3-macros 0.29.3
 - pyo3-macros-backend 0.29.3
-- quote 1.0.45
+- quote 1.0.47
 - r-efi 5.3.0
 - r-efi 6.0.0
 - rand 0.8.8
@@ -8572,18 +8576,18 @@ Used by:
 - ryu 1.0.23
 - semver 1.0.28
 - seq-macro 0.3.6
-- serde 1.0.229
-- serde_core 1.0.229
-- serde_derive 1.0.229
+- serde 1.0.230
+- serde_core 1.0.230
+- serde_derive 1.0.230
 - serde_derive_internals 0.29.1
-- serde_json 1.0.154
+- serde_json 1.0.157
 - serde_repr 0.1.21
 - serde_yaml_ng 0.9.36
 - shlex 2.0.1
 - simdutf8 0.1.5
 - siphasher 1.0.3
 - syn 2.0.117
-- syn 3.0.2
+- syn 3.0.10
 - thiserror 1.0.69
 - thiserror 2.0.21
 - thiserror-impl 1.0.69
@@ -8923,7 +8927,7 @@ limitations under the License.
 ## Apache License 2.0
 
 Used by:
-- chrono 0.4.45
+- chrono 0.4.46
 
 ```
 Rust-chrono is dual-licensed under The MIT License [1] and
@@ -9288,8 +9292,8 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 Used by:
 - alloc-no-stdlib 3.0.0
-- brotli 9.0.0
-- brotli-decompressor 6.0.1
+- brotli 9.1.5
+- brotli-decompressor 6.4.2
 
 ```
 Copyright (c) 2016 Dropbox, Inc.
@@ -9351,6 +9355,7 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 Used by:
 - alloc-stdlib 0.3.0
+- aws-lc-sys 0.48.0
 - sha1_smol 1.0.1
 
 ```
@@ -9431,7 +9436,7 @@ OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 ## Community Data License Agreement Permissive 2.0
 
 Used by:
-- webpki-roots 1.0.9
+- webpki-roots 1.0.12
 
 ```
 # Community Data License Agreement - Permissive - Version 2.0
@@ -9656,29 +9661,6 @@ Used by:
 ## ISC License
 
 Used by:
-- ring 0.17.14
-
-```
-Copyright 2015-2025 Brian Smith.
-
-Permission to use, copy, modify, and/or distribute this software for any
-purpose with or without fee is hereby granted, provided that the above
-copyright notice and this permission notice appear in all copies.
-
-THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
-WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
-MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY
-SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
-WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION
-OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN
-CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-```
-
---------------------------------------------------------------------------------
-
-## ISC License
-
-Used by:
 - libloading 0.9.0
 
 ```
@@ -9701,7 +9683,7 @@ THIS SOFTWARE.
 ## ISC License
 
 Used by:
-- rustls-webpki 0.103.13
+- rustls-webpki 0.103.17
 
 ```
 Except as otherwise noted, this project is licensed under the following
@@ -9723,6 +9705,25 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
 The files under third-party/chromium are licensed as described in
 third-party/chromium/LICENSE.
+```
+
+--------------------------------------------------------------------------------
+
+## ISC License
+
+Used by:
+- aws-lc-rs 1.20.0
+- aws-lc-sys 0.48.0
+
+```
+ISC License:
+
+Copyright (c) 2004-2010 by Internet Systems Consortium, Inc. ("ISC")
+Copyright (c) 1995-2003 by Internet Software Consortium
+
+Permission to use, copy, modify, and/or distribute this software for any purpose with or without fee is hereby granted, provided that the above copyright notice and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND ISC DISCLAIMS ALL WARRANTIES WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL ISC BE LIABLE FOR ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 ```
 
 --------------------------------------------------------------------------------
@@ -9761,7 +9762,7 @@ Used by:
 ## MIT License
 
 Used by:
-- brotli 9.0.0
+- brotli 9.1.5
 
 ```
 Copyright (c) 2009, 2010, 2013-2016 by the Brotli Authors.
@@ -9993,7 +9994,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ## MIT License
 
 Used by:
-- bytes 1.12.1
+- bytes 1.12.2
 
 ```
 Copyright (c) 2018 Carl Lerche
@@ -10621,11 +10622,11 @@ SOFTWARE.
 Used by:
 - block2 0.6.2
 - libm 0.2.16
-- napi 3.14.2
-- napi-build 2.6.0
-- napi-derive 3.6.12
-- napi-derive-backend 6.1.5
-- napi-sys 3.4.0
+- napi 3.17.0
+- napi-build 2.7.0
+- napi-derive 3.8.0
+- napi-derive-backend 9.0.0
+- napi-sys 3.4.1
 - objc2 0.6.4
 - objc2-encode 4.1.0
 - ownedbytes 0.9.0
@@ -10663,7 +10664,7 @@ USE OR OTHER DEALINGS IN THE SOFTWARE.
 ## MIT License
 
 Used by:
-- tokio 1.53.2
+- tokio 1.54.2
 - tokio-stream 0.1.18
 - tokio-util 0.7.18
 
@@ -11051,6 +11052,38 @@ SOFTWARE.
 ## MIT License
 
 Used by:
+- aws-lc-sys 0.48.0
+
+```
+The MIT License (MIT)
+
+Copyright (c) 2015-2020 the fiat-crypto authors (see
+https://github.com/mit-plv/fiat-crypto/blob/master/AUTHORS).
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+--------------------------------------------------------------------------------
+
+## MIT License
+
+Used by:
 - integer-encoding 3.0.4
 
 ```
@@ -11230,6 +11263,7 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 
 Used by:
 - unicode-ident 1.0.24
+- unicode-normalization 0.1.26
 
 ```
 UNICODE LICENSE V3

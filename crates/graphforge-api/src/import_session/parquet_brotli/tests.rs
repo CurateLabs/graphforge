@@ -82,16 +82,37 @@ fn every_allocator_denies_before_an_uncountable_request_and_returns_its_credit()
 }
 
 #[test]
-fn a_denied_constructor_never_reads_the_compressed_input() {
+fn a_denied_input_buffer_never_reads_the_compressed_input() {
     struct Unread;
     impl Read for Unread {
         fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
-            panic!("a denied Brotli constructor may not begin decoding");
+            panic!("a denied Brotli input buffer may not begin decoding");
         }
     }
-    let budget = shared(fixed_bytes() + INPUT_BYTES);
+    let budget = shared(fixed_bytes());
     let error = decode_with_budget(Unread, &mut [], &budget, None).unwrap_err();
     assert!(is_limit(&error), "{error}");
+    assert_eq!(budget.borrow().live, fixed_bytes());
+}
+
+#[test]
+fn the_decoder_constructor_allocates_nothing_beyond_the_input_buffer() {
+    // brotli-decompressor 6.4 allocates the context-map table on first use and
+    // checks that allocation; earlier 6.x allocated it unchecked here. Decoding
+    // with only the input buffer admitted must still fail typed at its first
+    // table allocation.
+    let budget = shared(fixed_bytes() + INPUT_BYTES);
+    let buffer = BoundedAlloc::<u8>::new(&budget).alloc_cell(INPUT_BYTES);
+    let decoder = Decoder::new(
+        &[][..],
+        buffer,
+        BoundedAlloc::new(&budget),
+        BoundedAlloc::new(&budget),
+        BoundedAlloc::new(&budget),
+    );
+    assert_eq!(budget.borrow().live, fixed_bytes() + INPUT_BYTES);
+    assert!(!budget.borrow().failed);
+    drop(decoder);
     assert_eq!(budget.borrow().live, fixed_bytes());
 }
 
@@ -102,8 +123,8 @@ fn constructor_and_initial_table_denials_are_typed_and_do_not_resume_decoding() 
     let huffman = std::mem::size_of::<HuffmanCode>();
     for capacity in [
         fixed_bytes(),                                         // input buffer
-        fixed_bytes() + INPUT_BYTES, // unchecked constructor context-map table
-        fixed_bytes() + INPUT_BYTES + 1080 * huffman, // block-type trees
+        fixed_bytes() + INPUT_BYTES,                           // first context-map table
+        fixed_bytes() + INPUT_BYTES + 1080 * huffman,          // block-type trees
         fixed_bytes() + INPUT_BYTES + (1080 + 3240) * huffman, // block-length trees
         fixed_bytes() + INPUT_BYTES + (1080 + 6480) * huffman, // ring/context state
     ] {
