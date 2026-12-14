@@ -131,9 +131,11 @@ impl ScalarUDFImpl for CypherBoolOp {
 /// as `i128`), `Utf8` (byte order, which is code point order) and `Boolean`
 /// (`false < true`). Any two values of one of these types are comparable, so
 /// Cypher's cross-type `null` never arises. Floats (a NaN operand compares
-/// `false` in Cypher), `LargeUtf8` and `Utf8View` (which [`cypher_compare`]
-/// does not order), dictionaries, lists, structs (maps, temporals, mixed-type
-/// values) and `Null` are not listed.
+/// `false` in Cypher), dictionaries, lists, structs (maps, temporals,
+/// mixed-type values) and `Null` are not listed. [`cypher_compare`] orders
+/// `LargeUtf8` and `Utf8View` as it orders `Utf8`, but they are not listed
+/// either: no facade input produces them (#2381), so they stay on the Cypher
+/// path.
 fn natively_ordered(data_type: &DataType) -> bool {
     matches!(
         data_type,
@@ -403,10 +405,26 @@ pub(crate) fn needs_cypher_order_key_type(t: &DataType) -> bool {
         && !is_duration_struct(t))
 }
 
+/// The text of a non-null string in any Arrow string encoding (`Utf8`,
+/// `LargeUtf8` or `Utf8View`), or `None` for any other value. Cypher has one
+/// string type whatever its encoding, so every string path reads through this
+/// (#2381).
+fn scalar_str(v: &ScalarValue) -> Option<&str> {
+    match v {
+        ScalarValue::Utf8(Some(s))
+        | ScalarValue::LargeUtf8(Some(s))
+        | ScalarValue::Utf8View(Some(s)) => Some(s),
+        _ => None,
+    }
+}
+
 pub(super) fn cypher_order_key(v: &ScalarValue) -> String {
     let v = unwrap_het(v.clone());
     if v.is_null() {
         return "99:null".to_string();
+    }
+    if let Some(s) = scalar_str(&v) {
+        return format!("60:str:{s}");
     }
     match &v {
         ScalarValue::Struct(s) if is_time_struct(&v.data_type()) => {
@@ -439,7 +457,6 @@ pub(super) fn cypher_order_key(v: &ScalarValue) -> String {
         ScalarValue::Struct(_) => "10:map".to_string(),
         ScalarValue::List(a) => format!("40:list:{}", cypher_list_order_key(&a.value(0))),
         ScalarValue::LargeList(a) => format!("40:list:{}", cypher_list_order_key(&a.value(0))),
-        ScalarValue::Utf8(Some(s)) | ScalarValue::LargeUtf8(Some(s)) => format!("60:str:{s}"),
         ScalarValue::Boolean(Some(b)) => format!("70:bool:{}", u8::from(*b)),
         ScalarValue::Int64(Some(n)) => {
             #[allow(
@@ -812,6 +829,9 @@ fn cypher_compare(a: &ScalarValue, b: &ScalarValue) -> Option<i8> {
     if a.is_null() || b.is_null() {
         return None;
     }
+    if let (Some(x), Some(y)) = (scalar_str(&a), scalar_str(&b)) {
+        return Some(to_i8(x.cmp(y)));
+    }
     match (&a, &b) {
         _ if is_numeric_scalar(&a) && is_numeric_scalar(&b) => {
             if let (Some(x), Some(y)) = (scalar_as_i128(&a), scalar_as_i128(&b)) {
@@ -822,7 +842,6 @@ fn cypher_compare(a: &ScalarValue, b: &ScalarValue) -> Option<i8> {
                     .map(to_i8)
             }
         }
-        (ScalarValue::Utf8(Some(x)), ScalarValue::Utf8(Some(y))) => Some(to_i8(x.cmp(y))),
         (ScalarValue::Boolean(Some(x)), ScalarValue::Boolean(Some(y))) => Some(to_i8(x.cmp(y))),
         (ScalarValue::Time64Nanosecond(Some(x)), ScalarValue::Time64Nanosecond(Some(y))) => {
             Some(to_i8(x.cmp(y)))
@@ -905,7 +924,7 @@ pub(super) fn cypher_order(a: &ScalarValue, b: &ScalarValue) -> std::cmp::Orderi
     let rank = |v: &ScalarValue| -> u8 {
         match v {
             ScalarValue::List(_) | ScalarValue::LargeList(_) => 1,
-            ScalarValue::Utf8(_) | ScalarValue::LargeUtf8(_) => 2,
+            ScalarValue::Utf8(_) | ScalarValue::LargeUtf8(_) | ScalarValue::Utf8View(_) => 2,
             ScalarValue::Boolean(_) => 3,
             _ if is_numeric_scalar(v) => 4,
             ScalarValue::Struct(_) => 5,
@@ -916,9 +935,11 @@ pub(super) fn cypher_order(a: &ScalarValue, b: &ScalarValue) -> std::cmp::Orderi
     if ra != rb {
         return ra.cmp(&rb);
     }
+    if let (Some(x), Some(y)) = (scalar_str(&a), scalar_str(&b)) {
+        return x.cmp(y);
+    }
     match (&a, &b) {
         (ScalarValue::List(x), ScalarValue::List(y)) => cypher_seq_order(&x.value(0), &y.value(0)),
-        (ScalarValue::Utf8(Some(x)), ScalarValue::Utf8(Some(y))) => x.cmp(y),
         (ScalarValue::Boolean(Some(x)), ScalarValue::Boolean(Some(y))) => x.cmp(y),
         (ScalarValue::Struct(x), ScalarValue::Struct(y)) => cypher_map_order(x, y),
         _ => match (scalar_as_f64(&a), scalar_as_f64(&b)) {
@@ -999,6 +1020,10 @@ pub(super) fn cypher_value_eq(l: &ScalarValue, r: &ScalarValue) -> Option<bool> 
     }
     if let Some(dr) = decode_het(r) {
         return cypher_value_eq(l, &dr);
+    }
+    // One string type in every encoding: `Utf8` equals `Utf8View` by text.
+    if let (Some(x), Some(y)) = (scalar_str(l), scalar_str(r)) {
+        return Some(x == y);
     }
     match (l, r) {
         (ScalarValue::List(a), ScalarValue::List(b)) => cypher_seq_eq(&a.value(0), &b.value(0)),
@@ -1086,6 +1111,12 @@ fn feed_equality_hash(v: &ScalarValue, h: &mut std::hash::DefaultHasher) -> bool
     if let Some(decoded) = decode_het(v) {
         return feed_equality_hash(&decoded, h);
     }
+    // Strings are equal by text in any encoding, so key them by text alone.
+    if let Some(s) = scalar_str(v) {
+        4_u8.hash(h);
+        s.hash(h);
+        return true;
+    }
     match v {
         ScalarValue::List(list) => feed_seq_hash(0, &list.value(0), h),
         ScalarValue::LargeList(list) => feed_seq_hash(1, &list.value(0), h),
@@ -1126,9 +1157,6 @@ fn feed_equality_hash(v: &ScalarValue, h: &mut std::hash::DefaultHasher) -> bool
                     | ScalarValue::Decimal64(..)
                     | ScalarValue::Decimal128(..)
                     | ScalarValue::Decimal256(..)
-                    | ScalarValue::Utf8(_)
-                    | ScalarValue::LargeUtf8(_)
-                    | ScalarValue::Utf8View(_)
                     | ScalarValue::Binary(_)
                     | ScalarValue::LargeBinary(_)
                     | ScalarValue::BinaryView(_)
@@ -1634,6 +1662,190 @@ mod tests {
         // null propagates
         assert_eq!(cypher_value_eq(&i(1), &S::Int64(None)), None);
         assert_eq!(cypher_value_eq(&S::Null, &i(1)), None);
+    }
+
+    /// The three Arrow string encodings, each building a string scalar (#2381).
+    fn string_encodings() -> [(&'static str, fn(Option<&str>) -> ScalarValue); 3] {
+        [
+            ("utf8", |s| ScalarValue::Utf8(s.map(str::to_owned))),
+            ("large_utf8", |s| {
+                ScalarValue::LargeUtf8(s.map(str::to_owned))
+            }),
+            ("utf8_view", |s| ScalarValue::Utf8View(s.map(str::to_owned))),
+        ]
+    }
+
+    /// Strings whose code point order differs from UTF-16 order (U+FF61 sorts
+    /// before U+1F600 by code point, after it by UTF-16 unit), with a prefix
+    /// pair and the empty string.
+    const ORDERED_STRINGS: [&str; 7] = ["", "A", "a", "ab", "b", "\u{ff61}", "\u{1f600}"];
+
+    #[test]
+    fn string_comparison_orders_every_encoding_pair_by_code_point() {
+        let ops: [(i8, &str, fn(std::cmp::Ordering) -> bool); 4] = [
+            (0, "<", std::cmp::Ordering::is_lt),
+            (1, "<=", std::cmp::Ordering::is_le),
+            (2, ">", std::cmp::Ordering::is_gt),
+            (3, ">=", std::cmp::Ordering::is_ge),
+        ];
+        let mut checked = 0;
+        for (left_name, left) in string_encodings() {
+            for (right_name, right) in string_encodings() {
+                for (i, x) in ORDERED_STRINGS.iter().enumerate() {
+                    for (j, y) in ORDERED_STRINGS.iter().enumerate() {
+                        let expected = i.cmp(&j);
+                        let (l, r) = (left(Some(x)), right(Some(y)));
+                        assert_eq!(
+                            cypher_compare(&l, &r),
+                            Some(expected as i8),
+                            "{left_name} {x:?} vs {right_name} {y:?}"
+                        );
+                        for (op, symbol, holds) in ops {
+                            assert_eq!(
+                                cypher_compare_pred(&l, &r, op),
+                                Some(holds(expected)),
+                                "{left_name} {x:?} {symbol} {right_name} {y:?}"
+                            );
+                            checked += 1;
+                        }
+                    }
+                }
+                // A null string in either position, or both, is null.
+                for (l, r) in [
+                    (left(None), right(Some("a"))),
+                    (left(Some("a")), right(None)),
+                    (left(None), right(None)),
+                ] {
+                    assert_eq!(cypher_compare(&l, &r), None, "{l:?} vs {r:?}");
+                    for (op, symbol, _) in ops {
+                        assert_eq!(
+                            cypher_compare_pred(&l, &r, op),
+                            None,
+                            "{l:?} {symbol} {r:?}"
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(checked, 9 * ORDERED_STRINGS.len().pow(2) * 4);
+    }
+
+    #[test]
+    fn strings_in_every_encoding_stay_incomparable_with_other_types() {
+        let others = [
+            ScalarValue::Int64(Some(1)),
+            ScalarValue::Float64(Some(1.0)),
+            ScalarValue::Boolean(Some(true)),
+            ScalarValue::Binary(Some(b"1".to_vec())),
+            ScalarValue::List(ScalarValue::new_list(
+                &[ScalarValue::Utf8(Some("1".into()))],
+                &DataType::Utf8,
+                true,
+            )),
+            ScalarValue::Null,
+        ];
+        for (name, string) in string_encodings() {
+            let s = string(Some("1"));
+            for other in &others {
+                assert_eq!(cypher_compare(&s, other), None, "{name} vs {other:?}");
+                assert_eq!(cypher_compare(other, &s), None, "{other:?} vs {name}");
+                for op in 0..4 {
+                    assert_eq!(cypher_compare_pred(&s, other, op), None);
+                    assert_eq!(cypher_compare_pred(other, &s, op), None);
+                }
+                let eq = if other.is_null() { None } else { Some(false) };
+                assert_eq!(cypher_value_eq(&s, other), eq, "{name} = {other:?}");
+                assert_eq!(cypher_value_eq(other, &s), eq, "{other:?} = {name}");
+            }
+            // Orderability still ranks a string after a list and before a
+            // boolean, whatever its encoding.
+            assert_eq!(
+                cypher_order(&s, &others[4]),
+                std::cmp::Ordering::Greater,
+                "{name} vs list"
+            );
+            assert_eq!(
+                cypher_order(&s, &others[2]),
+                std::cmp::Ordering::Less,
+                "{name} vs boolean"
+            );
+            assert_eq!(
+                cypher_order(&s, &others[0]),
+                std::cmp::Ordering::Less,
+                "{name} vs number"
+            );
+        }
+    }
+
+    #[test]
+    fn strings_in_different_encodings_are_equal_and_hash_identically() {
+        for (left_name, left) in string_encodings() {
+            for (right_name, right) in string_encodings() {
+                for x in ORDERED_STRINGS {
+                    for y in ORDERED_STRINGS {
+                        let (l, r) = (left(Some(x)), right(Some(y)));
+                        assert_eq!(
+                            cypher_value_eq(&l, &r),
+                            Some(x == y),
+                            "{left_name} {x:?} = {right_name} {y:?}"
+                        );
+                        let (hl, hr) = (cypher_equality_hash(&l), cypher_equality_hash(&r));
+                        assert!(hl.is_some() && hr.is_some(), "{l:?}, {r:?}");
+                        if x == y {
+                            assert_eq!(hl, hr, "{left_name} {x:?} vs {right_name} {y:?}");
+                        } else {
+                            assert_ne!(hl, hr, "{left_name} {x:?} vs {right_name} {y:?}");
+                        }
+                    }
+                }
+                assert_eq!(cypher_value_eq(&left(None), &right(Some("a"))), None);
+                assert_eq!(cypher_value_eq(&left(Some("a")), &right(None)), None);
+            }
+            assert_eq!(cypher_equality_hash(&left(None)), None, "{left_name}");
+        }
+        // The string key does not collide with an unequal number: `"1"` and
+        // `1` are keyed apart.
+        assert_ne!(
+            cypher_equality_hash(&ScalarValue::Utf8View(Some("1".into()))),
+            cypher_equality_hash(&ScalarValue::Int64(Some(1)))
+        );
+    }
+
+    #[test]
+    fn string_order_keys_and_min_max_agree_across_encodings() {
+        for (left_name, left) in string_encodings() {
+            assert_eq!(cypher_order_key(&left(None)), "99:null", "{left_name}");
+            for (right_name, right) in string_encodings() {
+                for (i, x) in ORDERED_STRINGS.iter().enumerate() {
+                    for (j, y) in ORDERED_STRINGS.iter().enumerate() {
+                        let (l, r) = (left(Some(x)), right(Some(y)));
+                        let (kl, kr) = (cypher_order_key(&l), cypher_order_key(&r));
+                        assert_eq!(kl, format!("60:str:{x}"), "{left_name}");
+                        assert_eq!(
+                            kl.cmp(&kr),
+                            i.cmp(&j),
+                            "key {left_name} {x:?} vs {right_name} {y:?}"
+                        );
+                        assert_eq!(
+                            cypher_order(&l, &r),
+                            i.cmp(&j),
+                            "order {left_name} {x:?} vs {right_name} {y:?}"
+                        );
+                    }
+                }
+            }
+        }
+        // min/max over a mix of encodings picks by text, not by encoding.
+        let mixed: Vec<ScalarValue> = ORDERED_STRINGS
+            .iter()
+            .rev()
+            .zip(string_encodings().iter().cycle())
+            .map(|(s, (_, encode))| encode(Some(s)))
+            .collect();
+        let min = mixed.iter().min_by(|a, b| cypher_order(a, b)).unwrap();
+        let max = mixed.iter().max_by(|a, b| cypher_order(a, b)).unwrap();
+        assert_eq!(scalar_str(min), Some(""));
+        assert_eq!(scalar_str(max), Some("\u{1f600}"));
     }
 
     #[test]
@@ -2472,6 +2684,11 @@ mod tests {
                 text("a"),
                 text("A"),
                 text("1"),
+                ScalarValue::LargeUtf8(Some("a".into())),
+                ScalarValue::Utf8View(Some("a".into())),
+                ScalarValue::Utf8View(Some("A".into())),
+                ScalarValue::LargeUtf8(None),
+                ScalarValue::Utf8View(None),
                 ScalarValue::Boolean(Some(true)),
                 ScalarValue::Boolean(Some(false)),
                 // lists, native and large, mixed element types, null and NaN inside
