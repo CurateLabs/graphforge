@@ -7,6 +7,10 @@ use std::process::{Command, Output};
 use serde_json::Value;
 use tempfile::TempDir;
 
+#[cfg(target_os = "linux")]
+#[path = "support/child_peak.rs"]
+mod child_peak;
+
 fn gf_bin() -> std::path::PathBuf {
     // The binary path may be relative; canonicalize before changing cwd.
     fs::canonicalize(env!("CARGO_BIN_EXE_gf")).expect("resolve same-build gf binary")
@@ -1279,22 +1283,41 @@ fn an_import_onto_an_unsupported_filesystem_keeps_its_code_and_exit_class() {
     assert_nothing_written(shm.path(), &destination);
 }
 
-/// Peak resident memory of the reaped `gf` children, from `getrusage`. nextest
-/// runs each test in its own process, so the high-water mark covers exactly the
-/// children this test reaped. `ru_maxrss` is in KiB on Linux. Two things would
-/// otherwise pollute it, and the test below avoids both: a child inherits the
-/// pages this process holds at the fork, so this process never holds the
-/// payload, and a reaped child's own reaped descendants fold in, so the
-/// bulk-build chain is never reaped here.
+/// Run `gf --project <project> <args>` like [`gf`], and its whole-life peak
+/// resident memory, from `wait4` on its own pid (see [`child_peak`]). A child
+/// inherits the pages this process holds at the fork, so this process never
+/// holds the payload; the child's own reaped descendants fold in, so the
+/// bulk-build chain is never run through here.
 #[cfg(target_os = "linux")]
-fn children_max_rss() -> u64 {
-    // SAFETY: `getrusage` only writes the zeroed `rusage` it is given.
-    let (status, usage) = unsafe {
-        let mut usage = std::mem::zeroed::<libc::rusage>();
-        (libc::getrusage(libc::RUSAGE_CHILDREN, &mut usage), usage)
+fn gf_peak(project: &Path, args: &[&str]) -> (Output, u64) {
+    use std::io::Read;
+    use std::process::Stdio;
+
+    let mut child = Command::new(gf_bin())
+        .arg("--project")
+        .arg(project)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("run same-build gf binary");
+    let mut stdout = child.stdout.take().unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+    let err = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        stderr.read_to_end(&mut bytes).unwrap();
+        bytes
+    });
+    let mut out = Vec::new();
+    stdout.read_to_end(&mut out).unwrap();
+    let reaped = child_peak::reap(&child, 0).expect("a blocking wait4 reaps");
+    let output = Output {
+        status: reaped.status,
+        stdout: out,
+        stderr: err.join().unwrap(),
     };
-    assert_eq!(status, 0, "getrusage failed");
-    u64::try_from(usage.ru_maxrss).expect("non-negative") * 1024
+    (output, reaped.peak_resident_bytes)
 }
 
 /// `length` deterministic letters, the same generator the API and OCI peak
@@ -1364,8 +1387,8 @@ fn write_blob_nodes(path: &Path) {
 
 /// Bulk-build the durable project through real `gf` processes, detached: the
 /// `import-session validate` child legitimately decodes the whole source, so
-/// it is reaped by the shell instead of this test and never enters
-/// [`children_max_rss`]. The sentinel appears after the commit child exits.
+/// it is reaped by the shell instead of this test and never enters a measured
+/// peak. The sentinel appears after the commit child exits.
 #[cfg(target_os = "linux")]
 fn build_project_detached(root: &Path, project: &Path, source: &Path) {
     use std::os::unix::process::CommandExt;
@@ -1394,8 +1417,8 @@ fn build_project_detached(root: &Path, project: &Path, source: &Path) {
         failed = failed.display(),
         op = uuid::Uuid::now_v7(),
     );
-    // The shell is never reaped here, so the build's memory never folds into
-    // this process's children's peak. It leads its own process group, so a
+    // The shell is never reaped by a measured `gf`, so the build's memory never
+    // folds into a measured peak. It leads its own process group, so a
     // timeout can stop the whole build.
     let shell = Command::new("sh")
         .arg("-c")
@@ -1439,7 +1462,7 @@ fn cli_export_and_import_peak_rss_stays_bounded_below_a_large_payload() {
     build_project_detached(root.path(), &project, &source);
 
     let bundle = root.path().join("project.gfpb");
-    let exported = json(&gf(
+    let (export, export_peak) = gf_peak(
         &project,
         &[
             "--json",
@@ -1452,11 +1475,12 @@ fn cli_export_and_import_peak_rss_stays_bounded_below_a_large_payload() {
             "--output",
             bundle.to_str().unwrap(),
         ],
-    ));
+    );
+    let exported = json(&export);
     assert_eq!(exported["contract"], "graphforge-portable-export/1");
 
     let destination = root.path().join("destination");
-    let imported = json(&gf(
+    let (import, import_peak) = gf_peak(
         &destination,
         &[
             "--json",
@@ -1466,10 +1490,11 @@ fn cli_export_and_import_peak_rss_stays_bounded_below_a_large_payload() {
             "--idempotency-key",
             &uuid::Uuid::now_v7().to_string(),
         ],
-    ));
+    );
+    let imported = json(&import);
     assert_eq!(imported["package_digest"], exported["package_digest"]);
 
-    let rss = children_max_rss();
+    let rss = export_peak.max(import_peak);
     let bundle_bytes = fs::metadata(&bundle).unwrap().len();
     println!("bundle_bytes={bundle_bytes} peak_child_rss_bytes={rss}");
     assert!(rss > 0, "the children's peak memory was not recorded");

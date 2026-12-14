@@ -13,6 +13,8 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
+#[path = "support/child_peak.rs"]
+mod child_peak;
 #[path = "support/portable_package.rs"]
 mod portable_package;
 use portable_package::{
@@ -287,29 +289,16 @@ fn effective_limits(pid: u32) -> Result<Effective, String> {
     }
 }
 
-/// Peak resident memory of the largest reaped child, from `getrusage`. The
-/// verifier is the only child the test process reaps (`exec` replaces the
-/// shell), and nextest runs each test in its own process. The kernel keeps the
-/// high-water mark over the whole life of the process, so the report built
-/// after end of input is included.
-fn children_max_rss() -> u64 {
-    // SAFETY: `getrusage` only writes the zeroed `rusage` it is given.
-    let (status, usage) = unsafe {
-        let mut usage = std::mem::zeroed::<libc::rusage>();
-        (libc::getrusage(libc::RUSAGE_CHILDREN, &mut usage), usage)
-    };
-    assert_eq!(status, 0, "getrusage failed");
-    // `ru_maxrss` is in KiB on Linux.
-    u64::try_from(usage.ru_maxrss).expect("non-negative") * 1024
-}
-
 struct Verified {
     code: Option<i32>,
     stdout: Vec<u8>,
     stderr: String,
     /// The limits the child ran under, when the run asked to read them.
     effective: Option<Effective>,
-    /// Whole-life peak resident memory of the reaped child.
+    /// Whole-life peak resident memory of the verifier, from `wait4` on its
+    /// own pid (see [`child_peak`]). `exec` replaces the shell, so that pid is
+    /// the verifier, and the kernel keeps the high-water mark over its whole
+    /// life, so the report built after end of input is included.
     max_rss: u64,
     fed: u64,
 }
@@ -411,9 +400,9 @@ fn verify_stream(
         stderr.read_to_string(&mut text).unwrap();
         text
     });
-    let status = loop {
-        if let Some(status) = child.try_wait().expect("poll gf") {
-            break status;
+    let reaped = loop {
+        if let Some(reaped) = child_peak::reap(&child, libc::WNOHANG) {
+            break reaped;
         }
         if started.elapsed() >= DEADLINE {
             child.kill().expect("kill the stalled verifier");
@@ -427,11 +416,11 @@ fn verify_stream(
         std::thread::sleep(Duration::from_millis(25));
     };
     Verified {
-        code: status.code(),
+        code: reaped.status.code(),
         stdout: out.join().unwrap(),
         stderr: err.join().unwrap(),
         effective,
-        max_rss: children_max_rss(),
+        max_rss: reaped.peak_resident_bytes,
         fed: feeder.join().unwrap(),
     }
 }

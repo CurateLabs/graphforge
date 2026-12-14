@@ -340,12 +340,21 @@ fn written_bytes() -> u64 {
     line.split_whitespace().nth(1).unwrap().parse().unwrap()
 }
 
-/// A 5 GiB opaque artifact in an otherwise valid package: a stream verifies it
-/// without holding it, writes next to nothing to disk, and reports it as
-/// evidence.
+/// Set in the child that [`a_five_gib_evidence_entry_streams_in_bounded_memory_with_no_disk`]
+/// starts; [`five_gib_evidence_stream_child`] does nothing without it.
+#[cfg(target_os = "linux")]
+const FIVE_GIB_CHILD: &str = "GF_TEST_FIVE_GIB_EVIDENCE_CHILD";
+
+/// The measured stream of [`a_five_gib_evidence_entry_streams_in_bounded_memory_with_no_disk`],
+/// run only in the fresh process that test starts. It checks the report and
+/// prints what the parent bounds: the bytes this thread wrote and the
+/// process's peak resident memory, which in this process is this stream's own.
 #[cfg(target_os = "linux")]
 #[test]
-fn a_five_gib_evidence_entry_streams_in_bounded_memory_with_no_disk() {
+fn five_gib_evidence_stream_child() {
+    if std::env::var_os(FIVE_GIB_CHILD).is_none() {
+        return;
+    }
     let length = 5 * GIB;
     let package = padded_package(length, zero_digest(length));
     let census_input: Vec<_> = package
@@ -378,12 +387,66 @@ fn a_five_gib_evidence_entry_streams_in_bounded_memory_with_no_disk() {
         "{:?}",
         report.plausibility
     );
+    let peak = peak_resident_bytes();
+    println!(
+        "FIVE_GIB_EVIDENCE evidence_entry_bytes={length} written_bytes={written} peak_resident_bytes={peak}"
+    );
+}
+
+/// A 5 GiB opaque artifact in an otherwise valid package: a stream verifies it
+/// without holding it, writes next to nothing to disk, and reports it as
+/// evidence.
+///
+/// The stream runs in a fresh process of this test binary. `VmHWM` is the
+/// whole process's high-water mark and never falls, so under `cargo test`,
+/// which the coverage build uses, it would hold every test that ran in this
+/// binary's process before or beside this one (#2415). In a process of its
+/// own it holds only this stream, under nextest and `cargo test` alike.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_five_gib_evidence_entry_streams_in_bounded_memory_with_no_disk() {
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "project_portable::plausibility_tests::five_gib_evidence_stream_child",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(FIVE_GIB_CHILD, "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&child.stdout);
+    assert!(
+        child.status.success(),
+        "the child failed: {stdout}\n{}",
+        String::from_utf8_lossy(&child.stderr)
+    );
+    assert!(
+        stdout.contains("1 passed"),
+        "the child ran no test: {stdout}"
+    );
+    // libtest prints the test's name on the line the child's report starts.
+    let line = stdout
+        .lines()
+        .find_map(|line| Some(line.split_once("FIVE_GIB_EVIDENCE ")?.1))
+        .unwrap_or_else(|| panic!("the child reported nothing: {stdout}"));
+    println!("{line}");
+    let field = |name: &str| -> u64 {
+        line.split_whitespace()
+            .find_map(|part| part.strip_prefix(name)?.strip_prefix('='))
+            .unwrap_or_else(|| panic!("no {name} in {line}"))
+            .parse()
+            .unwrap()
+    };
+    assert_eq!(field("evidence_entry_bytes"), 5 * GIB);
     // Opaque evidence is never staged for a page walk: the scan writes nothing
     // but what the stream's own controls need, whatever the entry's size. The
-    // staging writes run on this thread, so its `wchar` is all of them.
-    println!("evidence_entry_bytes={length} written_bytes={written}");
+    // staging writes run on the child's test thread, so its `wchar` is all of
+    // them.
+    let written = field("written_bytes");
     assert!(written < MIB as u64, "the stream wrote {written} bytes");
-    let peak = peak_resident_bytes();
+    let peak = field("peak_resident_bytes");
+    assert!(peak > 0, "the child's peak memory was not recorded");
     assert!(peak < GIB, "peak resident memory was {peak} bytes");
 }
 
