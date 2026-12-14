@@ -201,6 +201,9 @@ progressive-host-ladder-reclaim: install
 # is rendered into OUTPUT_DIR (outside WORK_ROOT) when the ladder finishes.
 # THROUGH=<rung id> stops early, leaving the ladder open. DIAGNOSTIC=1 skips the
 # quiet-host wait for iteration; its results are diagnostic_only and never card evidence.
+# CORE_PROFILE (16-core by default, or 8-core) sets the CPU cores BenchExec gives
+# each phase; a host with fewer CPUs is refused before anything launches, and
+# results of different profiles never mix.
 gdc-scorecard-binaries:
 	CARGO_TARGET_DIR="$(HOST_TARGET_DIR)" cargo build --locked --release --manifest-path ../Cargo.toml -p graphforge-cli
 	CARGO_TARGET_DIR="$(HOST_TARGET_DIR)" cargo build --locked --release --manifest-path Cargo.toml --bin graphforge-benchmark-gdc-scorecard
@@ -216,6 +219,7 @@ gdc-scorecard-run: install gdc-scorecard-binaries
 		--reserved-headroom-bytes "$(RESERVED_HEADROOM_BYTES)" \
 		$(if $(QUIET_HOST_WAIT_SECONDS),--quiet-host-wait-seconds "$(QUIET_HOST_WAIT_SECONDS)",) \
 		$(if $(THROUGH),--through "$(THROUGH)",) \
+		$(if $(CORE_PROFILE),--core-profile "$(CORE_PROFILE)",) \
 		$(if $(filter 1,$(DIAGNOSTIC)),--diagnostic,)
 
 gdc-scorecard-render: install

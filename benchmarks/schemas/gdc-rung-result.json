@@ -9,6 +9,10 @@
     "suite_id": { "enum": ["graphalytics", "snb-bi", "snb-interactive", "finbench-transaction"] },
     "rung_id": { "type": "string", "pattern": "^[A-Za-z0-9_.-]{1,80}$" },
     "label": { "type": "string", "minLength": 1, "maxLength": 80 },
+    "core_profile": {
+      "description": "The host core profile: how many CPU cores BenchExec gave each phase. Results of different profiles measure different hardware and are never compared as like for like.",
+      "enum": ["16-core", "8-core"]
+    },
     "status": { "enum": ["passed", "failed", "not_admitted"] },
     "failure": { "oneOf": [{ "$ref": "#/$defs/failure" }, { "type": "null" }] },
     "failures": { "type": "array", "items": { "$ref": "#/$defs/failure" } },
@@ -44,7 +48,7 @@
         "wall_seconds": { "const": 14400 },
         "query_timeout_seconds": { "type": "integer", "minimum": 1 },
         "memory_bytes": { "const": 4294967296 },
-        "cores": { "const": 16 }
+        "cores": { "enum": [16, 8] }
       },
       "required": ["wall_seconds", "query_timeout_seconds", "memory_bytes", "cores"],
       "additionalProperties": false
@@ -125,6 +129,7 @@
     "suite_id",
     "rung_id",
     "label",
+    "core_profile",
     "status",
     "failure",
     "failures",
@@ -142,6 +147,14 @@
   ],
   "additionalProperties": false,
   "allOf": [
+    {
+      "if": { "properties": { "core_profile": { "const": "16-core" } } },
+      "then": { "properties": { "limits": { "properties": { "cores": { "const": 16 } } } } }
+    },
+    {
+      "if": { "properties": { "core_profile": { "const": "8-core" } } },
+      "then": { "properties": { "limits": { "properties": { "cores": { "const": 8 } } } } }
+    },
     {
       "if": { "properties": { "status": { "const": "passed" } } },
       "then": {

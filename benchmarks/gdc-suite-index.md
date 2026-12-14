@@ -392,11 +392,18 @@ One rung:
    each result `claim: diagnostic_only`. Diagnostic runs are for iteration and
    are not card evidence: `gdc_scorecard_card` refuses them (`diagnostic_run`),
    and a ladder is never resumed over results of the other claim
-   (`ladder_claim_mismatch`).
+   (`ladder_claim_mismatch`). Before any rung, `run` holds the host to the
+   core profile (`--core-profile`, `16-core` by default or `8-core`; README,
+   Host core profiles): a host with fewer available CPUs than the profile is
+   refused as `host_cores_insufficient` before anything is resolved, written or
+   launched. Every result and card records its `core_profile`; a ladder never
+   resumes over another profile's results (`ladder_core_profile_mismatch`) and a
+   card never mixes them (`core_profile_mixed`).
 2. **Acquire** the rung's archive from the pinned dataset cache
    (`gdc_dataset_cache`); a pin mismatch is `checksum_mismatch`.
-3. **Convert, load, query**: three BenchExec runs of the
-   `graphforge-gdc-rung-phase-v1` definition, each executing
+3. **Convert, load, query**: three BenchExec runs of the core profile's
+   definition (`graphforge-gdc-rung-phase-v1` for `16-core`,
+   `graphforge-gdc-rung-phase-8-core-v1` for `8-core`), each executing
    `graphforge_bench.gdc_phase` on one task. `convert` runs the converter;
    `load` runs `gf import-session` begin, register, validate and commit;
    `query` runs `gf storage-attribution`, then the query driver, which reopens

@@ -365,6 +365,44 @@ a runaway query fails its samples and not the four-hour rung wall.
 workloads and references are built at rung time from the pinned parameters
 ([`gdc-suite-index.md`](gdc-suite-index.md#snb-bi-and-interactive-v1-scorecard-ladders-1904)).
 
+#### Host core profiles
+
+`CORE_PROFILE` (`run --core-profile`) names how many CPU cores BenchExec gives
+each phase. Only the core count differs; the 4 GiB phase limit, the four-hour
+rung wall, every `query_timeout_seconds`, the selections and the references are
+the same for both.
+
+| Profile | BenchExec definition | Host |
+| --- | --- | --- |
+| `16-core` (default) | `definitions/graphforge-gdc-rung-phase-v1.xml` | 16 or more available CPUs |
+| `8-core` | `definitions/graphforge-gdc-rung-phase-8-core-v1.xml` | 8 or more available CPUs |
+
+Every rung result, card and run summary records `core_profile`, and the card's
+hardware line ends with it. Results of different profiles measure different
+hardware and are never compared as like for like: a climb refuses to resume
+over another profile's results (`ladder_core_profile_mismatch`) and a card
+refuses a ladder whose rungs mix profiles (`core_profile_mixed`). Before it
+resolves, writes or launches anything, `run` compares the profile's cores with
+the CPUs the harness may run on (`sched_getaffinity`); a shortfall exits 2 with
+`host_cores_insufficient`, naming the profiles that fit, and leaves the work
+root and the evidence directory untouched.
+
+Choose the profile by the comparison it serves; a before/after comparison holds
+it fixed. The #2178 baseline and its first rerun ran on a 16-CPU host under
+`16-core`, so only `16-core` results compare with them. On an 8-CPU host both
+sides of a comparison (the baseline commit and the candidate) run under
+`CORE_PROFILE=8-core` and form their own `8-core` series:
+
+```bash
+make -C benchmarks gdc-scorecard-run CORE_PROFILE=8-core LADDER=<ladder spec> \
+  OUTPUT_DIR=<evidence dir> WORK_ROOT=<work root> DATASET_CACHE=<cache> [THROUGH=<rung id>]
+```
+
+Host preparation for a GDC ladder is the native admission below: the
+`prepare-ovhc-agency-host.sh` delegation, then
+`systemctl --user start benchexec.slice` as the benchmark user before the
+`+cpuset +io` delegation write and before admission (see the next section).
+
 Per-suite adapters own workload semantics through their own Rust runner and
 harness module. The SNB BI suite (`gdc_snb_bi`) maps the 20 `BI*` analytical
 reads onto the public Cypher / analyst-verb surface and fails closed on weighted
@@ -613,11 +651,17 @@ Issue #900/#745 certify on dedicated host **OVHC-AGENCY** under BenchExec
 cgroups v2. Disposable Fly execution remains optional offline tooling and is
 not the close path.
 
-Prepare controllers once (root), then admit and run as the unprivileged user:
+Prepare controllers once (root), then admit and run as the unprivileged user.
+On a fresh host the user manager has not created `benchexec.slice` yet, so start
+it first as the benchmark user: otherwise the `+cpuset +io` delegation write
+into the slice has no systemd-managed slice to act on, and admission is
+disqualified with `benchexec_cpuset_delegation_unavailable`.
 
 ```bash
+systemctl --user start benchexec.slice   # as the benchmark user, before the root step
 sudo benchmarks/scripts/prepare-ovhc-agency-host.sh
-# After first install, reboot or recreate the user manager so Delegate=yes applies.
+# After first install, reboot or recreate the user manager so Delegate=yes applies;
+# then start benchexec.slice again and rerun the root step before admission.
 mkdir -p "$HOME/graphforge-ladder"/{evidence,workspace,tmp}
 WORK_ROOT=$HOME/graphforge-ladder
 OUTPUT_DIR=$WORK_ROOT/evidence
