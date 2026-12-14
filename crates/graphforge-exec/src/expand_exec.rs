@@ -48,6 +48,7 @@ use graphforge_core::OntologyMode;
 use graphforge_ir::Direction;
 use graphforge_plan::VarLenExpandNode;
 use graphforge_plan::VarLenMode;
+use input_columns::admit_input;
 use input_columns::copy_mask;
 use input_columns::output_batch_rows;
 use input_columns::push_input_columns;
@@ -577,7 +578,8 @@ type Emission = (usize, u64, Vec<u64>);
 /// a charge the query fails naming this consumer.
 ///
 /// Charged while held, released as soon as it is handed on or dropped:
-/// - the input batch being expanded: `get_array_memory_size()`;
+/// - the input batch being expanded: the buffers it references, or its own
+///   compact copy when it is a sparse slice of a larger batch ([`admit_input`]);
 /// - a queued path: [`path_state_bytes`], released when it is expanded;
 /// - an emitted path: [`emission_bytes`], released when the batch carrying it is
 ///   sent;
@@ -703,8 +705,7 @@ async fn expand_bfs(
     let mut sent_any = false;
     while let Some(batch) = input.next().await {
         let input = batch.map_err(GfError::from_execution_error)?;
-        let input_bytes = input.get_array_memory_size();
-        grow_reservation(reservation, input_bytes)?;
+        let (input, input_bytes) = admit_input(reservation, input)?;
         cfg.metrics.input_rows(input.num_rows());
         if cfg.capture_epoch != 0 {
             demand::record_input(cfg.capture_epoch, cfg.edge_var, input.num_rows());

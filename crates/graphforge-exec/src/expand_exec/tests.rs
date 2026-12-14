@@ -2859,3 +2859,59 @@ fn a_sparse_single_hop_input_with_nullable_strings_charges_the_copy_workspace() 
     drop(cfg);
     assert_eq!(pool.leaked(), 0);
 }
+
+/// A hash aggregate emits its output as `batch_size` slices of one batch, so a
+/// 1,024-row input slice references the buffers of all 65,536 rows, which its
+/// producer still charges. The variable-length traversal holds a copy of the
+/// slice charged at the copy's size, not those buffers a second time (#2392);
+/// a dense batch is held and charged as it came.
+#[test]
+fn a_variable_length_traversal_holds_a_sparse_input_slice_as_its_own_copy() {
+    use arrow::array::UInt64Array;
+    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+    let rows = 65_536_u64;
+    let whole = RecordBatch::try_new(
+        Arc::new(arrow::datatypes::Schema::new(vec![
+            Field::new("node_id", DataType::UInt64, false),
+            Field::new("name", DataType::Utf8, true),
+        ])),
+        vec![
+            Arc::new(UInt64Array::from_iter_values(0..rows)),
+            Arc::new(StringArray::from_iter(
+                (0..rows).map(|row| (row % 9 != 0).then(|| format!("entity-{row}"))),
+            )),
+        ],
+    )
+    .unwrap();
+    let whole_bytes = whole.get_array_memory_size();
+    // A pool that cannot hold the whole batch's buffers: charging the slice
+    // at what it references would be refused.
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(whole_bytes / 2));
+    let mut reservation = ChunkedReservation::register(VAR_LEN_CONSUMER, &pool);
+
+    let slice = whole.slice(4_096, 1_024);
+    assert_eq!(slice.get_array_memory_size(), whole_bytes);
+    let (held, charged) = admit_input(&mut reservation, slice.clone()).unwrap();
+    assert_eq!(held, slice, "the copy holds the same rows");
+    assert_eq!(charged, held.get_array_memory_size());
+    assert!(charged * 16 < whole_bytes, "{charged} of {whole_bytes}");
+    for (held, slice) in held.columns().iter().zip(slice.columns()) {
+        assert!(!held.to_data().ptr_eq(&slice.to_data()), "held as a copy");
+    }
+    assert!(pool.reserved() < whole_bytes / 2);
+    reservation.shrink(charged);
+
+    let dense = arrow::compute::take_record_batch(
+        &whole,
+        &arrow::array::UInt32Array::from_iter_values(0..16_384),
+    )
+    .unwrap();
+    let (held, charged) = admit_input(&mut reservation, dense.clone()).unwrap();
+    for (held, dense) in held.columns().iter().zip(dense.columns()) {
+        assert!(held.to_data().ptr_eq(&dense.to_data()), "held as it came");
+    }
+    assert_eq!(charged, dense.get_array_memory_size());
+    reservation.shrink(charged);
+    drop(reservation);
+    assert_eq!(pool.reserved(), 0);
+}

@@ -88,8 +88,7 @@ pub(super) async fn reach_bfs(
     };
     while let Some(batch) = input.next().await {
         let input = batch.map_err(GfError::from_execution_error)?;
-        let input_bytes = input.get_array_memory_size();
-        grow_reservation(reservation, input_bytes)?;
+        let (input, input_bytes) = super::admit_input(reservation, input)?;
         if cfg.src_col_idx >= input.num_columns() {
             return Err(GfError::Execution(format!(
                 "VarLenExpand source column index {} out of range ({} input columns)",
