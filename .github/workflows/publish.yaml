@@ -61,8 +61,6 @@ jobs:
       npm_dist_tag: ${{ steps.version.outputs.npm_dist_tag }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: ./.github/actions/prepare-linux-runner
-        if: runner.os == 'Linux'
       - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
       - name: Require one version across Cargo, Python, and Node
         run: uv run --no-project --with packaging python scripts/set_release_version.py --check
@@ -178,8 +176,6 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: ./.github/actions/prepare-linux-runner
-        if: runner.os == 'Linux'
       - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
       - name: Build the sdist
         run: uvx --from 'maturin>=1.7,<2.0' maturin sdist --manifest-path crates/graphforge-bindings-py/Cargo.toml --out dist
