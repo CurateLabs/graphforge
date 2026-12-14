@@ -1,0 +1,11 @@
+name: Prepare Linux build storage
+description: Reclaim unused hosted SDKs for cold Cargo builds without paid persistent disks.
+runs:
+  using: composite
+  steps:
+    - name: Reclaim unused SDK storage
+      shell: bash
+      run: |
+        set -euo pipefail
+        sudo rm -rf /usr/share/dotnet /usr/local/lib/android /usr/local/.ghcup
+        df -h "$GITHUB_WORKSPACE"

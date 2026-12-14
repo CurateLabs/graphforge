@@ -30,42 +30,25 @@ Wall-clock targets live in
 `publish.yaml` is the whole release path: one workflow builds, publishes, and
 verifies a release. See `RELEASING.md` and the `publish.yaml` section below.
 
-Linux jobs run on the pinned `blacksmith-4vcpu-ubuntu-2404` image. The CI Gate
-Rust test lane is Cargo with nextest (`Rust Tests`, ADR 0048). It is the only
-Test Suite job that mounts a `target/` sticky disk: one shared volume keyed by
-the toolchain. The job-isolated PR Cargo volumes that #4 retired stay retired. Registry and pnpm dependencies still use
-the colocated cache through upstream `actions/cache@v6` and `actions/setup-node`.
-`publish.yaml` mounts no sticky disk; its build lanes use the colocated
-registry cache. Where a lane does mount a `target/` volume, use a sticky disk,
-not `actions/cache` blobs.
+## CI cost policy
 
-### Blacksmith-first CI storage policy
+This public repository uses standard GitHub-hosted Ubuntu 24.04, Windows 2025,
+and macOS 15 runners, whose compute is free for public repositories. macOS x64
+release builds use the native Intel image; arm64 builds use the Apple Silicon
+image. CodSpeed's isolated measurement runner remains unchanged because its
+banked measurements depend on that host.
 
-These rules apply (the earlier GitHub Actions cache-era bans blocked build speed):
+Do not add paid runner labels or persistent build volumes. Blacksmith's
+organization-wide Actions budget is $0 with **Block new work**. Its billing is
+independent of GitHub's Actions spending budget.
 
-| Allowed | Purpose |
-| --- | --- |
-| `useblacksmith/stickydisk` for `target/`, optional `.sccache`, large trees | Persist compile products across runs (~3s mount) |
-| Upstream `actions/cache@v6` for `~/.cargo/registry` + git (and pnpm/uv) | Colocated Blacksmith cache; exact lockfile keys |
-| Local `sccache` with `SCCACHE_DIR` on a sticky disk | Cross-crate compile cache without GHA-backend maturin sccache |
-| Bigger Blacksmith runners for release build cells | Linux 8/16 vCPU; larger macOS/Windows when needed |
-
-| Still forbidden | Why |
-| --- | --- |
-| Putting `target/` into `actions/cache` blobs | Wrong tool — use sticky disks |
-| Maturin-action `sccache: true` (GHA-integrated) | Prefer sticky `SCCACHE_DIR` / sticky `target/` |
-| Unbounded artifact uploads | Keep consumer-driven retention (`publish.yaml` keeps build artifacts 7 days) |
-
-Every Linux Test Suite job that compiles the workspace (Rust Tests, the
-harness/doc/feature job, the feature boundary, the bindings, and the benchmark
-harness) mounts its own sticky `target/` disk, keyed by job and toolchain. The
-Windows storage job does not. macOS/Windows release build cells use larger
-Blacksmith runners + colocated registry cache.
-
-macOS runners cost forty times Linux runners per minute (`$0.16` against
-`$0.004` for 4 vCPU), so no recurring workflow uses one. `publish.yaml` builds
-the macOS wheel and addons only on a release tag or a pull request that touches
-the release path.
+Cargo targets are ephemeral. Registry, pnpm, and uv dependency caches remain
+bounded by GitHub's cache service. Linux cold builds reclaim unused preinstalled
+.NET, Android, and Haskell SDK storage. The Rust PR lanes bound Cargo, nextest,
+libtest, and binding test concurrency to fit the standard runner's 16 GB RAM;
+their timeouts allow slower cold builds without dropping any test surface.
+The PR and merge-group gates, release matrices, coverage floors, and scheduled
+stress workloads remain required in their existing roles.
 
 ## Pull-request contract
 
@@ -81,7 +64,7 @@ the release path.
   `cargo test --workspace --locked`). Rust test data (TCK features, goldens,
   snapshots, fixtures, reference docs) also runs `Rust Tests`. The
   same Rust classification also runs native filesystem publication/admission
-  tests on `blacksmith-4vcpu-windows-2025`, including the project-root lock
+  tests on `windows-2025`, including the project-root lock
   tests. The Windows lane also exercises mapped semantic routes, legacy CAS
   translation, reserved-route adjacency/deletion, lazy stream isolation, and full
   and projected portable export/import/reopen through the Rust facade. Linux
@@ -125,7 +108,7 @@ harness tests and the tiny and ownership-growth lifecycle producer against a
 Cargo-built `gf`. When any crate changes, `Windows Storage`
 runs the native project-root lock, exact filesystem primitive, NTFS admission,
 and real publication-kill/fault-oracle cross-checks on
-`blacksmith-4vcpu-windows-2025`. Linux executes the same storage unit suite
+`windows-2025`. Linux executes the same storage unit suite
 through `Rust Tests`. These platform jobs record actual subprocess/handle
 observations; the simulator does not stand in for native evidence.
 
