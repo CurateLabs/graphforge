@@ -1,8 +1,7 @@
 name: Test Suite
 
 # The whole PR gate: lint, the Rust suite, the bindings built from the same
-# tree, and the Windows storage tests. There is no macOS lane (#1760): a macOS
-# runner minute costs forty Linux minutes. The `target_os = "macos"` admission
+# tree, and the Windows storage tests. The `target_os = "macos"` admission
 # code in graphforge-storage runs in CI only where publish.yaml's macOS wheel
 # lane opens a durable project, on a release tag or a release-path PR. `CI Gate` is the one required
 # status. The merge queue runs this same workflow on the tree that will land.
