@@ -1,0 +1,23 @@
+name: Reclaim runner disk
+description: >-
+  Remove preinstalled toolchains this repository never uses from a
+  GitHub-hosted Ubuntu runner, so a workspace build and the durable test
+  temporary root fit on the root volume.
+runs:
+  using: composite
+  steps:
+    - name: Remove unused preinstalled toolchains
+      shell: bash
+      run: |
+        set -euo pipefail
+        df -h /
+        sudo rm -rf \
+          /usr/local/lib/android \
+          /usr/share/dotnet \
+          /opt/ghc \
+          /usr/local/.ghcup \
+          /opt/hostedtoolcache/CodeQL \
+          /usr/local/share/powershell \
+          /usr/share/swift
+        sudo docker image prune --all --force > /dev/null
+        df -h /

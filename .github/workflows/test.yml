@@ -1,11 +1,11 @@
 name: Test Suite
 
 # The whole PR gate: lint, the Rust suite, the bindings built from the same
-# tree, and the Windows storage tests. There is no macOS lane (#1760): a macOS
-# runner minute costs forty Linux minutes. The `target_os = "macos"` admission
-# code in graphforge-storage runs in CI only where publish.yaml's macOS wheel
-# lane opens a durable project, on a release tag or a release-path PR. `CI Gate` is the one required
-# status. The merge queue runs this same workflow on the tree that will land.
+# tree, and the Windows storage tests. There is no macOS lane (#1760). The
+# `target_os = "macos"` admission code in graphforge-storage runs in CI only
+# where publish.yaml's macOS wheel lane opens a durable project, on a release
+# tag or a release-path PR. Every job runs on a free GitHub-hosted runner
+# (#2419). `CI Gate` is the one required status. The merge queue runs this same workflow on the tree that will land.
 on:
   pull_request:
     branches: ["main"]
@@ -26,7 +26,7 @@ env:
 jobs:
   changes:
     name: Classify Changes
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
       code: ${{ steps.filter.outputs.code }}
@@ -79,7 +79,7 @@ jobs:
   # indexes, which only prose changes can break.
   lint:
     name: Lint
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     needs: changes
     timeout-minutes: 20
     steps:
@@ -151,29 +151,26 @@ jobs:
     # Dev/test profiles keep debug assertions and overflow checks on; do not
     # switch this lane to a release profile.
     name: Rust Tests
-    runs-on: blacksmith-16vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Reclaim runner disk
+        uses: ./.github/actions/reclaim-runner-disk
       - name: Prepare native test temporary storage
         run: python3 scripts/test_environment.py --github-env "$GITHUB_ENV"
-
-      # Shared warm target/ volume. Cargo fingerprints every unit, so a stale
-      # artifact is rebuilt rather than trusted; the key moves with the
-      # toolchain so a compiler bump starts from an empty volume.
-      - name: Mount sticky target/ disk
-        uses: useblacksmith/stickydisk@3f6be1451e3cad893b778bc93495c80452a5da26 # v1.7.2
-        with:
-          key: ${{ github.repository }}-rust-tests-rust-1.96.0-target-v2
-          path: target
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # master
         with:
           toolchain: "1.96.0"
+      - name: Cache Rust dependency builds
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: rust-tests
 
       - name: Install cargo-nextest
         uses: taiki-e/install-action@ab6895351a88b908e96a4697860d4ffea5e57dbe # v2.87.27
@@ -198,24 +195,25 @@ jobs:
   # beside Rust Tests rather than lengthening it.
   rust-extras:
     name: Rust Harness, Doc, and Feature Tests
-    runs-on: blacksmith-8vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     needs: changes
     if: needs.changes.outputs.code == 'true'
     timeout-minutes: 45
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Reclaim runner disk
+        uses: ./.github/actions/reclaim-runner-disk
       - name: Prepare native test temporary storage
         run: python3 scripts/test_environment.py --github-env "$GITHUB_ENV"
-      - name: Mount sticky target/ disk
-        uses: useblacksmith/stickydisk@3f6be1451e3cad893b778bc93495c80452a5da26 # v1.7.2
-        with:
-          key: ${{ github.repository }}-rust-extras-rust-1.96.0-target-v1
-          path: target
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # master
         with:
           toolchain: "1.96.0"
+      - name: Cache Rust dependency builds
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: rust-extras
       - name: Install cargo-nextest
         uses: taiki-e/install-action@ab6895351a88b908e96a4697860d4ffea5e57dbe # v2.87.27
         with:
@@ -255,24 +253,25 @@ jobs:
   # they compile different code, so they build and test on their own.
   feature-boundary:
     name: API and Executor Feature Boundary
-    runs-on: blacksmith-8vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Reclaim runner disk
+        uses: ./.github/actions/reclaim-runner-disk
       - name: Prepare native test temporary storage
         run: python3 scripts/test_environment.py --github-env "$GITHUB_ENV"
-      - name: Mount sticky target/ disk
-        uses: useblacksmith/stickydisk@3f6be1451e3cad893b778bc93495c80452a5da26 # v1.7.2
-        with:
-          key: ${{ github.repository }}-feature-boundary-rust-1.96.0-target-v1
-          path: target
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # master
         with:
           toolchain: "1.96.0"
+      - name: Cache Rust dependency builds
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: feature-boundary
       - name: Cache Cargo registry
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -302,7 +301,7 @@ jobs:
   # here. The lists name the platform-sensitive tests.
   windows-storage:
     name: Windows Storage
-    runs-on: blacksmith-4vcpu-windows-2025
+    runs-on: windows-2025
     needs: changes
     if: needs.changes.outputs.platform == 'true'
     timeout-minutes: 45
@@ -389,21 +388,17 @@ jobs:
   # binding bug or a Rust bug the Rust lane missed; either blocks the merge.
   bindings:
     name: Python and Node Bindings
-    runs-on: blacksmith-8vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Reclaim runner disk
+        uses: ./.github/actions/reclaim-runner-disk
       - name: Prepare native test temporary storage
         run: python3 scripts/test_environment.py --github-env "$GITHUB_ENV"
-      - name: Mount sticky target/ disk
-        uses: useblacksmith/stickydisk@3f6be1451e3cad893b778bc93495c80452a5da26 # v1.7.2
-        with:
-          key: ${{ github.repository }}-bindings-rust-1.96.0-target-v2
-          path: target
-
       - name: Install uv
         uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
         with:
@@ -425,6 +420,10 @@ jobs:
         with:
           toolchain: "1.96.0"
           targets: wasm32-unknown-unknown
+      - name: Cache Rust dependency builds
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: bindings
       - name: Cache Cargo registry
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -551,29 +550,28 @@ jobs:
   # runners build against graphforge-api, so the lane follows crate changes.
   benchmarks:
     name: Benchmark Harness
-    runs-on: blacksmith-8vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     needs: changes
     if: needs.changes.outputs.benchmarks == 'true'
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Reclaim runner disk
+        uses: ./.github/actions/reclaim-runner-disk
       - name: Prepare native test temporary storage
         run: python3 scripts/test_environment.py --github-env "$GITHUB_ENV"
-      - name: Mount sticky target/ disk
-        uses: useblacksmith/stickydisk@3f6be1451e3cad893b778bc93495c80452a5da26 # v1.7.2
-        with:
-          key: ${{ github.repository }}-benchmarks-rust-1.96.0-target-v1
-          path: target
-      - name: Mount sticky benchmarks/target/ disk
-        uses: useblacksmith/stickydisk@3f6be1451e3cad893b778bc93495c80452a5da26 # v1.7.2
-        with:
-          key: ${{ github.repository }}-benchmarks-rust-1.96.0-benchmarks-target-v1
-          path: benchmarks/target
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # master
         with:
           toolchain: "1.96.0"
+      - name: Cache Rust dependency builds
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: benchmarks
+          workspaces: |
+            . -> target
+            benchmarks -> target
       - name: Cache Cargo registry
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -586,9 +584,9 @@ jobs:
         with:
           enable-cache: true
 
-      # The sticky target disks are shared across branches, and the GDC tests
-      # reuse any runner binary that already exists, so build every benchmark
-      # binary and gf from this tree first. Cargo is incremental: a no-op when
+      # The GDC tests reuse any runner binary that already exists in a restored
+      # target/ directory, so build every benchmark binary and gf from this
+      # tree first. Cargo is incremental: a no-op when
       # nothing changed.
       - name: Build benchmark binaries and gf from this tree
         run: |
@@ -643,7 +641,7 @@ jobs:
 
   agent-skills:
     name: Agent Skills
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     needs: changes
     timeout-minutes: 15
     if: needs.changes.outputs.agent_skills == 'true'
@@ -670,7 +668,7 @@ jobs:
 
   pulumi-static:
     name: Pulumi Static Validation
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     needs: changes
     timeout-minutes: 20
     if: needs.changes.outputs.pulumi == 'true'
@@ -719,7 +717,7 @@ jobs:
 
   terraform-static:
     name: Terraform Static Validation
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     needs: changes
     timeout-minutes: 20
     if: needs.changes.outputs.terraform == 'true'
@@ -758,7 +756,7 @@ jobs:
   # that ran must have passed.
   ci-gate:
     name: CI Gate
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     if: always()
     timeout-minutes: 5
     needs:

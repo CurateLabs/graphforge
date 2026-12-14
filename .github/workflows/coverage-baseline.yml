@@ -27,7 +27,7 @@ concurrency:
 jobs:
   rust-coverage-ledger:
     name: Rust Coverage Ledger
-    runs-on: blacksmith-16vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 180
     env:
       CARGO_INCREMENTAL: 0
@@ -51,20 +51,18 @@ jobs:
           echo "base=$base" >> "$GITHUB_OUTPUT"
           echo "Patch coverage base: $base"
 
-      # Every run otherwise recompiles the whole workspace under instrumentation.
-      # `cargo llvm-cov clean --workspace` drops workspace-member artifacts only,
-      # so third-party dependencies stay warm on this volume between runs.
-      - name: Mount coverage build disk
-        uses: useblacksmith/stickydisk@3f6be1451e3cad893b778bc93495c80452a5da26 # v1.7.2
-        with:
-          key: ${{ github.repository }}-coverage-rust-1.96.0-${{ hashFiles('Cargo.lock') }}-target-v1
-          path: target
+      - name: Reclaim runner disk
+        uses: ./.github/actions/reclaim-runner-disk
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # master
         with:
           toolchain: "1.96.0"
           components: llvm-tools-preview
+      - name: Cache Rust dependency builds
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: coverage
 
       - name: Cache Cargo registry
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

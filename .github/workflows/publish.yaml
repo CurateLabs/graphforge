@@ -52,7 +52,7 @@ env:
 jobs:
   version:
     name: Release version
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
       version: ${{ steps.version.outputs.version }}
@@ -95,9 +95,9 @@ jobs:
           # (glibc 2.17) container and passes `--manylinux 2_17`, so maturin's
           # own audit refuses the wheel rather than relabel it if any symbol
           # needs a newer glibc (#1645).
-          - { os: blacksmith-4vcpu-ubuntu-2404, target: linux-x86_64, wheel_tag: cp310-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64 }
-          - { os: blacksmith-12vcpu-macos-15, target: macos-arm64, wheel_tag: cp310-abi3-macosx_11_0_arm64 }
-          - { os: blacksmith-8vcpu-windows-2025, target: windows-amd64, wheel_tag: cp310-abi3-win_amd64 }
+          - { os: ubuntu-24.04, target: linux-x86_64, wheel_tag: cp310-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64 }
+          - { os: macos-15, target: macos-arm64, wheel_tag: cp310-abi3-macosx_11_0_arm64 }
+          - { os: windows-2025, target: windows-amd64, wheel_tag: cp310-abi3-win_amd64 }
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
     steps:
@@ -169,7 +169,7 @@ jobs:
 
   sdist:
     name: Python source distribution
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -192,13 +192,17 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: blacksmith-12vcpu-macos-15
+          - os: macos-15
             target: x86_64-apple-darwin
+            # GitHub's free macOS runner has 3 cores.
+            timeout_minutes: 90
             node_arch: x64
-          - os: blacksmith-12vcpu-macos-15
+          - os: macos-15
             target: aarch64-apple-darwin
+            # GitHub's free macOS runner has 3 cores.
+            timeout_minutes: 90
             node_arch: arm64
-          - os: blacksmith-4vcpu-ubuntu-2404
+          - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
             # The napi cross toolchain links against glibc 2.17, the floor the
             # Linux wheel and the aarch64 addon already meet; a native build on
@@ -229,7 +233,7 @@ jobs:
             # find native binding".
             node_version: "22"
             runtime_node_version: "20"
-          - os: blacksmith-8vcpu-windows-2025
+          - os: windows-2025
             target: x86_64-pc-windows-msvc
             node_arch: x64
             timeout_minutes: 90
@@ -378,7 +382,7 @@ jobs:
   npm-packages:
     name: npm packages
     needs: [version, addons]
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
       NPM_PACKAGE_VERSION: ${{ needs.version.outputs.npm_version }}
@@ -480,7 +484,7 @@ jobs:
 
   crates:
     name: Build packaged crates
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -618,7 +622,7 @@ jobs:
   verify-published:
     name: Install from the registries and run
     needs: [version, publish]
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
       RELEASE_VERSION: ${{ needs.version.outputs.version }}
