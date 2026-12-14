@@ -6,7 +6,7 @@
 //! spills, which an uncompressed Arrow IPC file cannot do. Sorts, aggregates
 //! and sort-merge joins under a small pool return the answers of a 1 GiB pool,
 //! with NULLs among their keys and values, over empty inputs, and page by page
-//! with `SKIP` and `LIMIT`.
+//! with `SKIP` and `LIMIT`, including pages too deep for a `TopK` (#2396).
 //!
 //! Each spilling sort prints its spill metrics; `--no-capture` shows them
 //! (the measurement method is in `docs/development/execution-resource-policy.md`).
@@ -240,9 +240,16 @@ fn rendered(batch: &RecordBatch) -> Vec<[String; 3]> {
         .collect()
 }
 
-/// Pages of [`AGGREGATE`]: each is a `TopK` of `skip + limit` rows over every
-/// group the spilling aggregate produced. The pages stay shallow because a
-/// `TopK` does not spill (#2396).
+/// The physical plan of `statement` under a `POOL` that spills.
+fn physical_plan(statement: &str, pool: u64) -> String {
+    let spill = TempDir::new().unwrap();
+    open(None, Some(&spill), pool)
+        .explain_stage(statement, graphforge_api::ExplainStage::PhysicalPlan)
+        .unwrap()
+}
+
+/// Pages of [`AGGREGATE`] near its start: each is a `TopK` of `skip + limit`
+/// rows over every group the spilling aggregate produced.
 #[test]
 fn pages_of_a_spilling_aggregate_return_exactly_their_rows() {
     const POOL: u64 = 16 * MIB;
@@ -262,10 +269,48 @@ fn pages_of_a_spilling_aggregate_return_exactly_their_rows() {
                 refused.to_string().contains("aggregate cannot spill"),
                 "{statement}: {refused}"
             );
+            let plan = physical_plan(&statement, POOL);
+            assert!(
+                plan.contains(&format!("TopK(fetch={})", skip + limit)),
+                "{statement}: a shallow page stays a TopK: {plan}"
+            );
         }
         let (page, _) = assert_large_budget_rows(None, POOL, &statement);
         assert_eq!(rendered(&page), groups[skip..skip + limit], "{statement}");
     }
+}
+
+/// Pages of [`AGGREGATE`] deep enough that a `TopK` of `skip + limit` rows,
+/// which cannot spill, outgrows the pool the full sort spills within (#2396):
+/// they are sorted by that spilling sort and then paged, up to and past the
+/// last group, the NULL one.
+#[test]
+fn deep_pages_of_a_spilling_aggregate_sort_by_spilling_and_return_exactly_their_rows() {
+    const POOL: u64 = 16 * MIB;
+    let groups = expected_groups();
+    assert_eq!(groups.len(), 199_801);
+    // A page before the end, a page that ends with the NULL group and is cut
+    // short by the end, and pages past the end.
+    for (skip, limit) in [(199_794, 5), (199_796, 10), (199_801, 10), (300_000, 3)] {
+        let statement = format!("{AGGREGATE} SKIP {skip} LIMIT {limit}");
+        let plan = physical_plan(&statement, POOL);
+        assert!(
+            !plan.contains("TopK"),
+            "{statement}: a deep page is a full sort: {plan}"
+        );
+        let (page, evidence) = assert_large_budget_rows(None, POOL, &statement);
+        let end = (skip + limit).min(groups.len());
+        assert_eq!(rendered(&page), groups[skip.min(end)..end], "{statement}");
+        assert!(
+            !spilling_sorts(&evidence).is_empty(),
+            "{statement}: the sort under the page spills: {evidence:#?}"
+        );
+    }
+    assert_eq!(
+        groups.last().unwrap()[0],
+        "null",
+        "the NULL group sorts last"
+    );
 }
 
 const JOIN_NODES: usize = 16_384;

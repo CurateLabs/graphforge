@@ -614,9 +614,10 @@ fn set_execution_options(config: &mut datafusion::prelude::SessionConfig) {
 /// builds hash joins' dynamic filters.
 const DYNAMIC_FILTER_PUSHDOWN_RULE: &str = "FilterPushdown(Post)";
 
-/// DataFusion's default physical rules with the join-memory guard, and
-/// [`graphforge_storage::PropertyEqualityBuildRule`] inserted directly before
-/// the post-optimization filter pushdown.
+/// DataFusion's default physical rules with the join-memory guard, and the
+/// [`crate::topk_memory::TopKMemoryRule`] and
+/// [`graphforge_storage::PropertyEqualityBuildRule`] inserted, in that order,
+/// directly before the post-optimization filter pushdown.
 ///
 /// The equality build swaps a hash join's inputs. DataFusion 56 refuses that
 /// swap once `FilterPushdown::new_post_optimization()` has given the join a
@@ -644,6 +645,12 @@ fn session_physical_optimizer_rules(
     rules.insert(
         position,
         Arc::new(graphforge_storage::PropertyEqualityBuildRule),
+    );
+    // A sort whose TopK cannot fit the pool becomes a full sort that spills,
+    // before the pushdown gives that TopK a dynamic filter (#2396).
+    rules.insert(
+        position,
+        Arc::new(crate::topk_memory::TopKMemoryRule::new(memory_budget_bytes)),
     );
     Ok(rules)
 }

@@ -36,7 +36,7 @@
 use std::sync::Arc;
 
 use arrow::compute::SortOptions;
-use arrow::datatypes::SchemaRef;
+use arrow::datatypes::{DataType, SchemaRef};
 use datafusion::common::Result;
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TreeNode};
@@ -135,13 +135,16 @@ pub(crate) fn row_width(schema: &SchemaRef) -> usize {
     schema
         .fields()
         .iter()
-        .map(|field| {
-            field
-                .data_type()
-                .primitive_width()
-                .unwrap_or(VARIABLE_WIDTH_VALUE_BYTES)
-        })
+        .map(|field| value_width(field.data_type()))
         .sum()
+}
+
+/// Bytes a value of `data_type` is assumed to occupy: its width when it is
+/// fixed, and [`VARIABLE_WIDTH_VALUE_BYTES`] otherwise.
+pub(crate) fn value_width(data_type: &DataType) -> usize {
+    data_type
+        .primitive_width()
+        .unwrap_or(VARIABLE_WIDTH_VALUE_BYTES)
 }
 
 /// A sort-merge join of `left` and `right` on `join`'s keys, with the columns
