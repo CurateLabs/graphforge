@@ -827,3 +827,71 @@ fn whole_graph_counts_do_not_materialize_property_uuid_nominations() {
         assert_eq!(count(&result.batches), SMALL_NODES as i64);
     }
 }
+
+/// The property rows nominated reads asked for, and the rows `query` returns.
+fn nominated_rows(forge: &GraphForge, query: &str, ident: i64) -> (u64, Vec<RecordBatch>) {
+    let _capture = LifecycleIoCapture::install();
+    graphforge_storage::io_stats::reset();
+    let result = forge
+        .execute_with_params(
+            query,
+            &HashMap::from([("ident".to_owned(), IrLiteral::Int(ident))]),
+        )
+        .expect("statement executes");
+    let requested = graphforge_storage::io_stats::snapshot()
+        .expect("requested I/O statistics")
+        .property_rows_requested;
+    (requested, result.batches)
+}
+
+/// OPTIONAL MATCH runs its outer input from a copy whose hash joins release
+/// their build sides once the outer side is drained (#2414). The copy keeps the
+/// UUID nominations its property reads were planned with: the outer side asks
+/// the property store for exactly the rows the same MATCH alone asks for.
+#[test]
+fn optional_match_outer_side_property_reads_stay_nominated() {
+    let _serial = serial();
+    let built = build(SMALL_NODES);
+    let forge = open(&built.project);
+    // The anchor join nominates every Entity to its equality read, and the
+    // neighbour's enrichment join nominates the anchor's FAN_OUT neighbours.
+    let outer_rows = (SMALL_NODES + FAN_OUT) as u64;
+    let matched = "MATCH (a:Entity {ident: $ident})-[:LINK]->(b) RETURN count(b.ident) AS n";
+    let optional = "MATCH (a:Entity {ident: $ident})-[:LINK]->(b) \
+                    OPTIONAL MATCH (b)-[:LINK]->(c) \
+                    RETURN count(b.ident) AS n, count(c) AS m";
+    let plan = forge
+        .explain_stage(
+            &optional.replace("$ident", "5"),
+            graphforge_api::ExplainStage::PhysicalPlan,
+        )
+        .unwrap();
+    let outer = plan
+        .split_once("OptionalMatchExec")
+        .map(|(_, below)| below)
+        .unwrap_or_else(|| panic!("{plan}"));
+    assert!(
+        outer.contains("HashJoinExec: mode=CollectLeft, join_type=Left")
+            && outer.contains("UuidBuildKeyTapExec"),
+        "{plan}"
+    );
+    for (query, counts) in [(matched, vec![FAN_OUT as i64]), (optional, vec![4, 4])] {
+        // The first run admits the route's footers once per session.
+        let _ = nominated_rows(&forge, query, 5);
+        let (requested, batches) = nominated_rows(&forge, query, 5);
+        assert_eq!(requested, outer_rows, "{query}");
+        assert_eq!(batches.len(), 1);
+        let row: Vec<i64> = batches[0]
+            .columns()
+            .iter()
+            .map(|column| {
+                column
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .value(0)
+            })
+            .collect();
+        assert_eq!(row, counts, "{query}");
+    }
+}

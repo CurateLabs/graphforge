@@ -265,3 +265,30 @@ async fn trail_edge_reads_are_counted_once_at_the_shared_read_site() {
     assert_eq!(expands.len(), 1, "{text}");
     assert_eq!(count(&expands[0], "edge_rows_read"), 4, "{text}");
 }
+
+/// OPTIONAL MATCH runs its outer input from a copy whose hash joins release
+/// their build sides once the outer side is drained (#2414). The plan shows
+/// that copy, so the outer join and the operators around it report what they
+/// did: the four people, each enriched with its name.
+#[tokio::test]
+async fn optional_match_outer_join_keeps_its_metrics_once_its_build_is_released() {
+    let (text, rows) = analyze(
+        "MATCH (a:Person) OPTIONAL MATCH (a)-[:KNOWS*1..2]->(b) \
+         RETURN a.name AS an, b.name AS bn",
+    )
+    .await;
+    // Alice reaches Bob, Carol and Dave (twice, by two routes), Bob reaches
+    // Carol and Dave, Carol reaches Dave; Dave keeps one null-extended row.
+    assert_eq!(rows, 8);
+
+    let optional = &operators(&text, "OptionalMatchExec")[0];
+    assert_eq!(count(optional, "outer_rows"), 4, "{text}");
+    let (_, outer) = text.split_once("OptionalMatchExec").unwrap();
+    let join = &operators(outer, "HashJoinExec")[0];
+    for metric in ["output_rows", "build_input_rows", "input_rows"] {
+        assert_eq!(count(join, metric), 4, "{metric}: {text}");
+    }
+    assert_compute_time_recorded(join);
+    let tap = &operators(outer, "UuidBuildKeyTapExec")[0];
+    assert_eq!(count(tap, "output_rows"), 4, "{text}");
+}

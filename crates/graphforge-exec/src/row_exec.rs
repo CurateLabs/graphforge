@@ -67,6 +67,11 @@ pub struct OptionalMatchExec {
     /// their metrics, so `children` shows the executed copy once it exists.
     /// Only the first execution is kept.
     executed_inner: Arc<OnceLock<Arc<dyn ExecutionPlan>>>,
+    /// The copy of `outer` this node executed, when `outer` holds a join that
+    /// buffers its build side on the plan node: the copy's joins release their
+    /// build sides once the outer side is drained (#2414). As with
+    /// `executed_inner`, `children` shows it and only the first is kept.
+    executed_outer: Arc<OnceLock<Arc<dyn ExecutionPlan>>>,
 }
 
 impl OptionalMatchExec {
@@ -94,6 +99,7 @@ impl OptionalMatchExec {
             props,
             metrics: ExecutionPlanMetricsSet::new(),
             executed_inner: Arc::new(OnceLock::new()),
+            executed_outer: Arc::new(OnceLock::new()),
         }
     }
 
@@ -191,7 +197,7 @@ impl ExecutionPlan for OptionalMatchExec {
 
     fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
         vec![
-            &self.outer,
+            self.executed_outer.get().unwrap_or(&self.outer),
             self.executed_inner.get().unwrap_or(&self.inner),
         ]
     }
@@ -220,6 +226,7 @@ impl ExecutionPlan for OptionalMatchExec {
             props: self.props.clone(),
             metrics: self.metrics.clone(),
             executed_inner: Arc::new(OnceLock::new()),
+            executed_outer: Arc::new(OnceLock::new()),
         }))
     }
 
@@ -233,7 +240,14 @@ impl ExecutionPlan for OptionalMatchExec {
                 "OptionalMatchExec only has partition 0, got {partition}"
             )));
         }
-        let outer = self.outer.clone();
+        // The joins of this copy release their build sides once it is drained.
+        let (outer, outer_builds) = match outer_build::detach_outer_builds(&self.outer)? {
+            Some(detached) => {
+                let _ = self.executed_outer.set(Arc::clone(&detached.plan));
+                (detached.plan, Some(detached.release))
+            }
+            None => (self.outer.clone(), None),
+        };
         let inner = self.inner.clone();
         let correlated_seed = self.correlated_seed;
         let mut cfg = OptionalConfig {
@@ -254,6 +268,10 @@ impl ExecutionPlan for OptionalMatchExec {
         let fut = async move {
             let budget = optional_memory::Budget::new(&context);
             let outer_batches = budget.collect(outer, context.clone()).await?;
+            // Nothing probes the outer side's build sides any more. Release
+            // them before the inner side runs; the guard does so on error or
+            // cancellation too.
+            drop(outer_builds);
             let mapped = cfg.null_safe_keys && cfg.join_keys.len() > 1;
             let outer_batches = if mapped {
                 budget.compact(outer_batches, &cfg.outer_schema)?
@@ -970,6 +988,7 @@ fn unwind_explode(
 
 mod anchored_expansion;
 mod optional_memory;
+mod outer_build;
 
 /// Pinned Arrow copy envelope shared by single-hop materialization.
 pub(crate) fn hop_copy_bytes(
@@ -994,3 +1013,5 @@ pub(super) mod tests;
 
 #[cfg(test)]
 mod optional_memory_tests;
+#[cfg(test)]
+mod outer_build_tests;
