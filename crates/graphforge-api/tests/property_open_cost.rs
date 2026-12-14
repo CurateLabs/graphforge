@@ -22,7 +22,11 @@
 //! a same-inode, same-length flip in one is refused by the text or vector
 //! `find` that touches it.
 //!
-//! The tests share one process counter, so they serialize on a lock.
+//! `rchar` counts every thread's reads, so a test that does I/O on another
+//! thread inside a measured window adds its reads to that window. `cargo test`,
+//! which the coverage build uses, runs this binary's tests as threads of one
+//! process (nextest runs one per process), so every test here, measured or
+//! not, holds [`SERIAL`] for its whole body (#2371).
 
 #![cfg(feature = "search")]
 
@@ -39,6 +43,7 @@ use graphforge_api::{
 use graphforge_core::uuid::Uuid;
 use graphforge_storage::{GraphFileRole, resolve_project_generation};
 
+/// Held by every test in this binary for its whole body; see the module docs.
 static SERIAL: Mutex<()> = Mutex::new(());
 
 const NODES: usize = 1 << 12;
@@ -521,6 +526,9 @@ fn find_vector(forge: &GraphForge) -> Result<usize, graphforge_core::GfError> {
 #[cfg(unix)]
 #[test]
 fn text_and_vector_find_refuse_a_flipped_ordinal_block() {
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let project = tempfile::tempdir().unwrap();
     let path = project.path().join("state");
     build_indexed_project(&path, 8);
@@ -590,6 +598,9 @@ fn find_name(forge: &GraphForge, query: &str) -> usize {
 #[cfg(unix)]
 #[test]
 fn find_checks_a_mutated_generation_against_its_ordinal_identity() {
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let project = tempfile::tempdir().unwrap();
     let path = project.path().join("state");
     build_indexed_project(&path, 8);
