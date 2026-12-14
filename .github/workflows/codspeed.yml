@@ -38,7 +38,7 @@ concurrency:
 jobs:
   nightly:
     name: Check Latest Main
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
       sha: ${{ steps.main.outputs.sha }}
@@ -85,7 +85,7 @@ jobs:
     name: Rust Benchmarks
     needs: nightly
     if: needs.nightly.outputs.should-run == 'true'
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
       - name: Checkout code
@@ -182,7 +182,7 @@ jobs:
     name: Scheduled Storage Peak Memory Artifact
     needs: nightly
     if: github.event_name == 'workflow_dispatch' && needs.nightly.outputs.should-run == 'true'
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -199,7 +199,7 @@ jobs:
         run: /usr/bin/time -v cargo bench -p graphforge-storage --bench storage_io spill_compaction -- --sample-count 10 2> compaction-memory.txt
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: storage-memory-${{ github.sha }}-blacksmith-4vcpu-ubuntu-2404
+          name: storage-memory-${{ github.sha }}-ubuntu-24.04
           path: |
             replay-memory.txt
             compaction-memory.txt
