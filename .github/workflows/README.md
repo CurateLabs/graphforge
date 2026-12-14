@@ -30,6 +30,10 @@ Wall-clock targets live in
 `publish.yaml` is the whole release path: one workflow builds, publishes, and
 verifies a release. See `RELEASING.md` and the `publish.yaml` section below.
 
+The self-hosted `gf-ovh` runner pool (ephemeral Incus job containers on
+dedicated hosts) is provisioned by `scripts/ci-host/`; see
+[`docs/development/self-hosted-ci.md`](../../docs/development/self-hosted-ci.md).
+
 Linux jobs run on the pinned `blacksmith-4vcpu-ubuntu-2404` image. The CI Gate
 Rust test lane is Cargo with nextest (`Rust Tests`, ADR 0048). It is the only
 Test Suite job that mounts a `target/` sticky disk: one shared volume keyed by

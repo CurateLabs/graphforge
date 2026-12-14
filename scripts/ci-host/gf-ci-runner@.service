@@ -1,0 +1,19 @@
+[Unit]
+Description=GraphForge CI runner slot %i (ephemeral Incus job container)
+After=network-online.target incus.service
+Wants=network-online.target
+Requires=incus.service
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/gf-ci/runner.env
+# Each run serves exactly one job; systemd starts the next.
+ExecStart=/usr/local/libexec/gf-ci/runner-slot.sh %i
+Restart=always
+RestartSec=5
+# Stopping a slot drops the job's container with it.
+KillMode=mixed
+TimeoutStopSec=60
+
+[Install]
+WantedBy=multi-user.target
