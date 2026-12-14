@@ -190,6 +190,19 @@ depending on whether their payload compresses) and the `graphforge-api` test
 `spill_compression` (spilling sorts, aggregates and sort-merge joins return
 their large-budget answers, including NULLs and empty inputs).
 
+An `ORDER BY` with a fetch (`LIMIT n`, or `SKIP k LIMIT n` with fetch
+`k + n`) runs as DataFusion's `TopK`, which holds its fetch rows in memory and
+cannot spill. A `TopK` is kept only while its estimate fits half the pool:
+three input rows (its batch store, up to twice the retained rows before it
+compacts, plus the compaction copy) and one encoded sort key per fetched row,
+for every partition that runs one, with each variable-width value counted at
+the 64 bytes the hash-join guard assumes. A deeper fetch is planned as the full
+sort, which spills, under a limit of the same fetch (`graphforge_exec`'s
+`topk_memory`, #2396), so a deep page completes in a pool where the same
+`ORDER BY` without the page completes. The `graphforge-api` test
+`spill_compression` pages to and past the end of a spilling sort and checks
+that shallow pages stay `TopK`.
+
 To measure what compression saves, run the facade sorts and print their
 `spilled_bytes`: `cargo nextest run -p graphforge-api --test spill_compression
 --no-capture`. Each spilling sort prints its `spill_count`, `spilled_rows` and

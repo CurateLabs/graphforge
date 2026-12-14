@@ -538,6 +538,7 @@ mod late_attach;
 mod query_pool;
 mod session;
 mod sort_runs;
+mod topk_memory;
 mod traversal_destination;
 mod validated_spill;
 pub use session::{
