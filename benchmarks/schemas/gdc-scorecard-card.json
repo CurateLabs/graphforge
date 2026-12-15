@@ -29,6 +29,10 @@
     "fair_use_label": { "const": "These are not LDBC Benchmark Results." },
     "variance_line": { "type": "string", "minLength": 1, "maxLength": 200 },
     "hardware": { "type": "object" },
+    "core_profile": {
+      "description": "The host core profile every rung on the card ran under; a card never mixes profiles.",
+      "enum": ["16-core", "8-core"]
+    },
     "graph": {
       "type": "object",
       "properties": {
@@ -211,6 +215,7 @@
     "fair_use_label",
     "variance_line",
     "hardware",
+    "core_profile",
     "graph",
     "load",
     "on_disk_bytes",

@@ -36,6 +36,14 @@ pass, and the card is rendered from the largest passing rung
 (``launch_host`` is ``{"skipped": "diagnostic"}``) and stamps every result
 ``claim: diagnostic_only``. A card is never built from such results, and a
 certified climb never resumes over them (or the reverse).
+
+``run --core-profile`` names the host core profile (``CORE_PROFILES``): how many
+CPU cores BenchExec gives each phase. ``16-core`` is the default; ``8-core``
+runs the same method on an 8-CPU host. Every result, card and summary records
+its profile, and results of different profiles are never mixed: a climb does
+not resume over another profile's results and a card refuses a ladder that mixes
+them. A host with fewer available CPUs than the profile is refused
+(``host_cores_insufficient``) before anything is written or launched.
 """
 
 from __future__ import annotations
@@ -135,7 +143,31 @@ BUILDER_MODULES = {
 # value): BenchExec's memory limit for every phase, and the second guard on a
 # phase's largest single-process peak RSS.
 MEMORY_LIMIT_BYTES = 4 * 1024**3
-CORES = 16
+
+
+@dataclass(frozen=True)
+class CoreProfile:
+    """A host core profile: the CPU cores BenchExec gives every phase, and its definition.
+
+    Only the core count differs between profiles; the memory limit, walls,
+    timeouts, selections and references are the method's own. Results of
+    different profiles measure different hardware and are never compared as
+    like for like.
+    """
+
+    id: str
+    cores: int
+    definition: str
+
+
+CORE_PROFILES = {
+    profile.id: profile
+    for profile in (
+        CoreProfile("16-core", 16, DEFINITION),
+        CoreProfile("8-core", 8, "graphforge-gdc-rung-phase-8-core-v1"),
+    )
+}
+DEFAULT_CORE_PROFILE = CORE_PROFILES["16-core"]
 SHARED_IDENTITY_KEYS = (
     "commit",
     "producer_sha256",
@@ -166,6 +198,21 @@ class GdcExecutables:
 BenchExecRunner = Callable[[Path, GdcExecutables, Mapping[str, Any], Path], int]
 
 
+def staged_definition(stage: Path) -> str:
+    """The run definition of the staged ``benchmark.xml``: the one BenchExec runs."""
+    try:
+        names = [
+            str(element.attrib.get("name"))
+            for element in ET.parse(stage / "benchmark.xml").getroot().findall("rundefinition")
+        ]
+    except (OSError, ET.ParseError) as error:
+        raise ControllerError(f"staged BenchExec definition is unreadable: {error}") from error
+    known = {profile.definition for profile in CORE_PROFILES.values()}
+    if len(names) != 1 or names[0] not in known:
+        raise ControllerError(f"staged BenchExec definition is not a GDC rung phase: {names}")
+    return names[0]
+
+
 def host_benchexec(
     stage: Path, executables: GdcExecutables, identities: Mapping[str, Any], work_root: Path
 ) -> int:
@@ -174,7 +221,7 @@ def host_benchexec(
     Every phase runs under the rung's declared memory envelope as BenchExec's own
     memory limit (a cgroup `memory.max`), not the progressive ladder's 96 GB
     ceiling. GraphForge's bulk builder reads the cgroup it runs in, so it plans a
-    build that fits the envelope.
+    build that fits the envelope. The run definition is the staged core profile's.
     """
     return _run_benchexec(
         stage,
@@ -182,9 +229,29 @@ def host_benchexec(
         identities,
         durable_root=work_root,
         home=work_root,
-        rundefinition=DEFINITION,
+        rundefinition=staged_definition(stage),
         memory_limit=f"{MEMORY_LIMIT_BYTES}B",
     )
+
+
+def available_cores() -> int:
+    """The CPUs this process may run on: the set BenchExec allocates phase cores from."""
+    return len(os.sched_getaffinity(0))
+
+
+def require_host_cores(profile: CoreProfile, available: int) -> None:
+    """Refuse a profile that needs more CPU cores than the host offers.
+
+    BenchExec would refuse each phase at launch, after the rung had acquired its
+    archive and staged its workspace; this refuses before anything is written.
+    """
+    if available < profile.cores:
+        fitting = [other.id for other in CORE_PROFILES.values() if other.cores <= available]
+        raise LadderError(
+            "host_cores_insufficient",
+            f"the {profile.id} profile needs {profile.cores} CPU cores and this host offers "
+            f"{available}; profiles that fit: {', '.join(fitting) or 'none'}",
+        )
 
 
 def _digest(path: Path) -> str:
@@ -192,9 +259,9 @@ def _digest(path: Path) -> str:
 
 
 def gdc_producer_digest(root: Path) -> str:
-    """Bind the harness package, this phase definition and the GDC schemas."""
+    """Bind the harness package, every core profile's phase definition and the GDC schemas."""
     paths = set(producer_files(root))
-    paths.add(root / "definitions" / f"{DEFINITION}.xml")
+    paths.update(root / "definitions" / f"{p.definition}.xml" for p in CORE_PROFILES.values())
     paths.update((root / "schemas").glob("gdc-*.json"))
     paths.add(root / "schemas" / "benchexec-run-evidence.json")
     digest = hashlib.sha256()
@@ -299,6 +366,7 @@ class Ladder:
     benchexec: BenchExecRunner = host_benchexec
     # A diagnostic climb skips the quiet-host wait and yields no card evidence.
     diagnostic: bool = False
+    core_profile: CoreProfile = DEFAULT_CORE_PROFILE
 
     @property
     def claim(self) -> str:
@@ -359,7 +427,9 @@ def _stage_phase(
     """Stage the definition, identity-checked executables and the phase task."""
     ladder = rung.ladder
     stage = Path(tempfile.mkdtemp(prefix="gf-gdc-phase-", dir=parent))
-    _stage_benchmark_xml(ladder.root, stage, wall_seconds=wall_seconds, definition=DEFINITION)
+    _stage_benchmark_xml(
+        ladder.root, stage, wall_seconds=wall_seconds, definition=ladder.core_profile.definition
+    )
     bin_dir = stage / "bin"
     bin_dir.mkdir()
     tmp_dir = rung.workspace / "tmp"
@@ -669,7 +739,12 @@ def run_phase(rung: Rung, name: str, task: dict[str, Any], wall_seconds: int) ->
         document = None
         invalid: str | None = None
         if measured is not None and telemetry is not None:
-            limits = Limits(float(wall_seconds), None, MEMORY_LIMIT_BYTES, tuple(range(CORES)))
+            limits = Limits(
+                float(wall_seconds),
+                None,
+                MEMORY_LIMIT_BYTES,
+                tuple(range(ladder.core_profile.cores)),
+            )
             try:
                 document = normalize_run(benchexec=measured, graphforge=telemetry, limits=limits)
                 validate_schema(ladder.root, "benchexec-run-evidence.json", document)
@@ -1069,6 +1144,7 @@ def _result(
         "suite_id": rung.ladder.spec.suite_id,
         "rung_id": rung.spec["id"],
         "label": rung.spec["label"],
+        "core_profile": rung.ladder.core_profile.id,
         "status": status,
         "failure": rung.failures[0] if rung.failures else None,
         "failures": rung.failures,
@@ -1077,7 +1153,7 @@ def _result(
             "wall_seconds": MAXIMUM_WALL_SECONDS,
             "query_timeout_seconds": rung.ladder.spec.document["query_timeout_seconds"],
             "memory_bytes": MEMORY_LIMIT_BYTES,
-            "cores": CORES,
+            "cores": rung.ladder.core_profile.cores,
         },
         "launch_host": dict(launch_host) if launch_host is not None else None,
         "work_root_capacity": dict(capacity) if capacity is not None else None,
@@ -1208,6 +1284,12 @@ def _existing_result(ladder: Ladder, rung_spec: Mapping[str, Any]) -> dict[str, 
     if result["claim"] != ladder.claim:
         # Diagnostic results never seed a certified climb, nor the reverse.
         raise LadderError("ladder_claim_mismatch", prefix)
+    if result["core_profile"] != ladder.core_profile.id:
+        # Another profile measured other hardware: never resumed over (#2416).
+        raise LadderError(
+            "ladder_core_profile_mismatch",
+            f"{prefix} ran under {result['core_profile']}, this climb is {ladder.core_profile.id}",
+        )
     return result
 
 
@@ -1283,6 +1365,7 @@ def prepare(
     opener: gdc_dataset_cache.Opener = gdc_dataset_cache.default_opener,
     benchexec: BenchExecRunner = host_benchexec,
     diagnostic: bool = False,
+    core_profile: CoreProfile = DEFAULT_CORE_PROFILE,
 ) -> Ladder:
     work_root = require_work_root(work_root)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -1302,6 +1385,7 @@ def prepare(
         opener=opener,
         benchexec=benchexec,
         diagnostic=diagnostic,
+        core_profile=core_profile,
     )
 
 
@@ -1330,6 +1414,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="skip the quiet-host wait; results are diagnostic_only and never card evidence",
     )
+    run.add_argument(
+        "--core-profile",
+        choices=sorted(CORE_PROFILES),
+        default=DEFAULT_CORE_PROFILE.id,
+        help="CPU cores BenchExec gives each phase; results of different profiles never mix",
+    )
     run.add_argument("--host-label", default="OVHC-AGENCY")
     run.add_argument("--storage-medium", default="NVMe")
     args = parser.parse_args(argv)
@@ -1344,6 +1434,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             paths = card.write_card(root, spec, args.output_dir.resolve())
             print(paths["text"].read_text(encoding="utf-8"), end="")
             return 0
+        core_profile = CORE_PROFILES[args.core_profile]
+        # Before anything is resolved, written or launched: a host short of the
+        # profile's cores is refused here, not by BenchExec mid-rung.
+        require_host_cores(core_profile, available_cores())
         executables = GdcExecutables(
             gf=_resolve_executable(args.gf, "gf"),
             driver=_resolve_executable(args.driver, DRIVER_NAME),
@@ -1360,6 +1454,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             host_label=args.host_label,
             storage_medium=args.storage_medium,
             diagnostic=args.diagnostic,
+            core_profile=core_profile,
         )
         try:
             # The same native BenchExec admission the Graph500 host ladder requires.
@@ -1374,6 +1469,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         summary: dict[str, Any] = {
             "suite_id": ladder.spec.suite_id,
+            "core_profile": ladder.core_profile.id,
             "rungs": [
                 {"rung_id": r["rung_id"], "status": r["status"], "failure": r["failure"]}
                 for r in results

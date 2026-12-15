@@ -99,7 +99,10 @@ CSV-to-Parquet conversion time from the BenchExec run of that phase; latency,
 throughput and Graphalytics `Tp` from this driver clock; peak RSS from each
 BenchExec-run phase's largest process high-water mark; on-disk bytes from the
 product's storage-attribution receipt; node and edge counts from the driver's
-reconciliation after reopen.
+reconciliation after reopen. Every card and rung result also names its host core
+profile (`16-core` or `8-core`, `benchmarks/README.md`, Host core profiles):
+numbers measured under different profiles are never compared as like for like,
+and a card refuses a ladder that mixes them.
 
 ## AssertionLedger merge comparison
 

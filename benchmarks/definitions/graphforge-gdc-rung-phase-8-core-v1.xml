@@ -1,0 +1,7 @@
+<?xml version="1.0"?>
+<benchmark tool="graphforge_bench.tools.graphforge_gdc_phase" walltimelimit="14400 s"
+           cpuCores="8">
+  <rundefinition name="graphforge-gdc-rung-phase-8-core-v1">
+    <tasks name="phase"><include>phase.json</include></tasks>
+  </rundefinition>
+</benchmark>

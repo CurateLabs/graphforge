@@ -18,6 +18,7 @@ import os
 from pathlib import Path
 import resource
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -56,7 +57,11 @@ from graphforge_bench.progressive_host_run import (
     reclaim_rung_workspace,
     reclaim_workspace,
 )
-from graphforge_bench.progressive_run import _run_benchexec
+from graphforge_bench.progressive_run import (
+    ControllerError,
+    _run_benchexec,
+    _stage_benchmark_xml,
+)
 from graphforge_bench.tools.graphforge_gdc_phase import EXECUTABLE, Tool
 from jsonschema import Draft202012Validator
 
@@ -100,9 +105,15 @@ class FakeBenchExec:
         # or None (the phase's cgroup was never observed).
         self.swap = swap
         self.stages: list[Path] = []
+        # The run definition and its cpuCores, as each staged benchmark.xml declares them.
+        self.definitions: list[tuple[str, str]] = []
 
     def __call__(self, stage: Path, executables: Any, identities: Any, work_root: Path) -> int:
         self.stages.append(stage)
+        benchmark = ET.parse(stage / "benchmark.xml").getroot()
+        self.definitions.append(
+            (gdc_rung.staged_definition(stage), str(benchmark.attrib.get("cpuCores")))
+        )
         raw = stage / "raw"
         raw.mkdir()
         task = SimpleNamespace(input_files_or_identifier=[str(stage / "phase.json")])
@@ -195,6 +206,7 @@ class Scratch(unittest.TestCase):
         *,
         opener: Any = serve_fixture_archives,
         diagnostic: bool = False,
+        core_profile: gdc_rung.CoreProfile = gdc_rung.DEFAULT_CORE_PROFILE,
     ) -> gdc_rung.Ladder:
         return gdc_rung.prepare(
             root=ROOT,
@@ -209,6 +221,7 @@ class Scratch(unittest.TestCase):
             opener=opener,
             benchexec=benchexec,
             diagnostic=diagnostic,
+            core_profile=core_profile,
         )
 
 
@@ -234,6 +247,10 @@ class TinyLadderEndToEndTests(Scratch):
         self.assertTrue(gdc_rung.ladder_finished(ladder.spec, results))
         self.assertEqual(len(benchexec.stages), 6)
         self.assertEqual(sorted(self.output.glob("snb-interactive-sf2-*")), [])
+        # The default 16-core profile: its definition, limits and label.
+        self.assertEqual(set(benchexec.definitions), {("graphforge-gdc-rung-phase-v1", "16")})
+        for result in results:
+            self.assertEqual((result["core_profile"], result["limits"]["cores"]), ("16-core", 16))
 
         passed, failed = results
         # Three BenchExec documents per rung, each the schema-valid authority.
@@ -358,6 +375,8 @@ class TinyLadderEndToEndTests(Scratch):
         self.assertEqual(card["peak_rss"]["load_bytes"], load["graphforge"]["peak_rss_bytes"])
         self.assertGreater(card["on_disk_bytes"], 0)
         self.assertEqual(card["latency"]["samples"], 7)
+        self.assertEqual(card["core_profile"], "16-core")
+        self.assertTrue(by_label["Hardware"].endswith("; 16-core profile"), by_label["Hardware"])
 
         # Resuming a finished ladder launches nothing and changes nothing.
         again = gdc_rung.climb(
@@ -370,6 +389,57 @@ class TinyLadderEndToEndTests(Scratch):
         self.assertEqual(len(benchexec.stages), 6)
         with self.assertRaises(FileExistsError):
             write_card(ROOT, ladder.spec, self.output)
+
+    def test_an_eight_core_ladder_runs_its_own_definition_and_never_mixes_on_a_card(
+        self,
+    ) -> None:
+        benchexec = FakeBenchExec()
+        ladder = self.ladder(
+            self.executables, benchexec, core_profile=gdc_rung.CORE_PROFILES["8-core"]
+        )
+        results = gdc_rung.climb(
+            ladder,
+            reserved_headroom_bytes=0,
+            quiet_host_wait_seconds=0,
+            quiet_host=lambda _wait: QUIET,
+        )
+        self.assertEqual([r["status"] for r in results], ["passed", "failed"])
+        # Every phase staged the 8-core definition; nothing else about the method moved.
+        self.assertEqual(benchexec.definitions, [("graphforge-gdc-rung-phase-8-core-v1", "8")] * 6)
+        for result in results:
+            self.assertEqual(result["core_profile"], "8-core")
+            self.assertEqual(
+                result["limits"],
+                {
+                    "wall_seconds": gdc_rung.MAXIMUM_WALL_SECONDS,
+                    "query_timeout_seconds": ladder.spec.document["query_timeout_seconds"],
+                    "memory_bytes": 4 * 1024**3,
+                    "cores": 8,
+                },
+            )
+        for phase in gdc_rung.PHASES:
+            document = json.loads(
+                (self.output / f"snb-interactive-sf0-{phase}-benchexec.json").read_text()
+            )
+            self.assertEqual(document["limits"]["cores"], list(range(8)))
+            self.assertEqual(document["limits"]["memory_bytes"], gdc_rung.MEMORY_LIMIT_BYTES)
+
+        # A ladder whose rungs ran under different profiles builds no card.
+        sf1 = self.output / "snb-interactive-sf1-result.json"
+        original = sf1.read_bytes()
+        mixed = json.loads(original)
+        mixed["core_profile"], mixed["limits"]["cores"] = "16-core", 16
+        sf1.write_text(json.dumps(mixed), encoding="utf-8")
+        with self.assertRaises(CardError) as refused:
+            write_card(ROOT, ladder.spec, self.output)
+        self.assertEqual(refused.exception.cause, "core_profile_mixed")
+        self.assertEqual(sorted(self.output.glob("*-card.*")), [])
+        sf1.write_bytes(original)
+
+        # The card names the profile it was measured under.
+        card = json.loads(write_card(ROOT, ladder.spec, self.output)["json"].read_text())
+        self.assertEqual(card["core_profile"], "8-core")
+        self.assertIn("; 8-core profile\n", render_card(card))
 
     def test_the_spec_query_timeout_reaches_the_driver_and_the_result(self) -> None:
         tasks: list[tuple[str, dict[str, Any]]] = []
@@ -590,6 +660,40 @@ class LadderControlTests(Scratch):
                 diagnostic, quiet_host=lambda _wait: self.fail("nothing launches on a mismatch")
             )
         self.assertEqual(mismatch.exception.cause, "ladder_claim_mismatch")
+
+    def test_a_climb_never_resumes_over_another_core_profile(self) -> None:
+        self.climb(self.failed_acquisition_ladder(diagnostic=False))
+        eight = self.ladder(
+            self.executables,
+            FakeBenchExec(),
+            core_profile=gdc_rung.CORE_PROFILES["8-core"],
+        )
+        with self.assertRaises(gdc_rung.LadderError) as mismatch:
+            self.climb(eight, quiet_host=lambda _wait: self.fail("nothing launches on a mismatch"))
+        self.assertEqual(mismatch.exception.cause, "ladder_core_profile_mismatch")
+        self.assertIn("16-core", str(mismatch.exception))
+
+    def test_a_result_records_its_profile_and_the_schema_ties_it_to_the_cores(self) -> None:
+        self.climb(
+            self.ladder(
+                self.executables,
+                FakeBenchExec(),
+                opener=lambda _url: contextlib.closing(io.BytesIO(b"not the pinned archive")),
+                core_profile=gdc_rung.CORE_PROFILES["8-core"],
+            )
+        )
+        published = json.loads((self.output / "snb-interactive-sf0-result.json").read_text())
+        self.assertEqual((published["core_profile"], published["limits"]["cores"]), ("8-core", 8))
+        validator = Draft202012Validator(
+            json.loads((ROOT / "schemas/gdc-rung-result.json").read_text())
+        )
+        self.assertEqual(list(validator.iter_errors(published)), [])
+        for profile, cores in (("8-core", 16), ("16-core", 8)):
+            mislabelled = {**published, "core_profile": profile}
+            mislabelled["limits"] = {**published["limits"], "cores": cores}
+            self.assertNotEqual(list(validator.iter_errors(mislabelled)), [], profile)
+        unlabelled = {key: value for key, value in published.items() if key != "core_profile"}
+        self.assertNotEqual(list(validator.iter_errors(unlabelled)), [])
 
     def test_a_busy_host_launches_nothing_and_records_nothing(self) -> None:
         ladder = self.ladder(self.executables, FakeBenchExec())
@@ -904,6 +1008,103 @@ class LadderControlTests(Scratch):
         self.assertEqual(error.exception.cause, "output_dir_inside_work_root")
 
 
+class CoreProfileAdmissionTests(Scratch):
+    """A host short of the profile's cores is refused before anything is written."""
+
+    def run_cli(self, *extra: str, cores: int) -> tuple[int, dict[str, Any]]:
+        stderr = io.StringIO()
+        with (
+            patch.object(gdc_rung, "available_cores", return_value=cores),
+            patch.object(gdc_rung, "prepare", side_effect=AssertionError("prepared")),
+            patch.object(gdc_rung, "_native_authority", side_effect=AssertionError("admitted")),
+            contextlib.redirect_stderr(stderr),
+        ):
+            status = gdc_rung.main(
+                [
+                    "run",
+                    "--ladder",
+                    str(LADDER),
+                    "--output-dir",
+                    str(self.output),
+                    "--work-root",
+                    str(self.work),
+                    "--dataset-cache",
+                    str(self.cache),
+                    "--gf",
+                    str(self.scratch / "absent" / "gf"),
+                    "--driver",
+                    str(self.scratch / "absent" / "driver"),
+                    *extra,
+                ]
+            )
+        return status, json.loads(stderr.getvalue())["error"]
+
+    def test_a_core_shortfall_is_a_typed_refusal_that_leaves_the_work_root_clean(self) -> None:
+        # The default profile is 16-core; an 8-CPU host is refused at admission.
+        status, error = self.run_cli(cores=8)
+        self.assertEqual(status, 2)
+        self.assertEqual(error["cause"], "host_cores_insufficient")
+        self.assertIn("16-core profile needs 16 CPU cores and this host offers 8", error["message"])
+        self.assertIn("profiles that fit: 8-core", error["message"])
+        # Nothing was resolved, written or launched: no authority directory, no
+        # workspace, and no evidence directory.
+        self.assertEqual(list(self.work.iterdir()), [])
+        self.assertFalse(self.output.exists())
+        status, error = self.run_cli("--core-profile", "8-core", cores=4)
+        self.assertEqual((status, error["cause"]), (2, "host_cores_insufficient"))
+        self.assertIn("profiles that fit: none", error["message"])
+        self.assertEqual(list(self.work.iterdir()), [])
+
+    def test_a_profile_the_host_fits_passes_admission(self) -> None:
+        # Admission passes, so the run reaches executable resolution (absent here).
+        for profile, cores in (("8-core", 8), ("8-core", 16), ("16-core", 16)):
+            status, error = self.run_cli("--core-profile", profile, cores=cores)
+            self.assertEqual((status, error["cause"]), (2, "execution_failed"), profile)
+        self.assertEqual(list(self.work.iterdir()), [])
+
+    def test_the_available_cores_are_this_process_cpu_set(self) -> None:
+        self.assertEqual(gdc_rung.available_cores(), len(os.sched_getaffinity(0)))
+
+
+class CoreProfileDefinitionTests(unittest.TestCase):
+    """Each profile's definition differs from the 16-core one in its cores and name only."""
+
+    def test_profiles_change_only_the_cores(self) -> None:
+        self.assertEqual(gdc_rung.DEFAULT_CORE_PROFILE.id, "16-core")
+        self.assertEqual(gdc_rung.DEFAULT_CORE_PROFILE.definition, gdc_rung.DEFINITION)
+        reference = ET.parse(ROOT / "definitions" / f"{gdc_rung.DEFINITION}.xml").getroot()
+        self.assertEqual(reference.attrib["cpuCores"], "16")
+        for profile in gdc_rung.CORE_PROFILES.values():
+            path = ROOT / "definitions" / f"{profile.definition}.xml"
+            definition = ET.parse(path).getroot()
+            self.assertEqual(definition.attrib["cpuCores"], str(profile.cores), profile.id)
+            self.assertEqual(
+                {k: v for k, v in definition.attrib.items() if k != "cpuCores"},
+                {k: v for k, v in reference.attrib.items() if k != "cpuCores"},
+            )
+            self.assertNotIn("memlimit", path.read_text(encoding="utf-8"))
+            (rundefinition,) = definition.findall("rundefinition")
+            self.assertEqual(rundefinition.attrib["name"], profile.definition)
+            self.assertEqual(
+                ET.tostring(rundefinition.find("tasks")),
+                ET.tostring(reference.find("rundefinition/tasks")),
+            )
+
+    def test_the_producer_digest_binds_every_profile_definition(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="gdc-producer-") as raw:
+            copy = Path(raw) / "benchmarks"
+            for name in ("harness", "definitions", "schemas"):
+                shutil.copytree(
+                    ROOT / name, copy / name, ignore=shutil.ignore_patterns("__pycache__")
+                )
+            for name in ("pyproject.toml", "uv.lock"):
+                shutil.copyfile(ROOT / name, copy / name)
+            before = gdc_rung.gdc_producer_digest(copy)
+            eight = copy / "definitions" / "graphforge-gdc-rung-phase-8-core-v1.xml"
+            eight.write_text(eight.read_text().replace('cpuCores="8"', 'cpuCores="6"'))
+            self.assertNotEqual(gdc_rung.gdc_producer_digest(copy), before)
+
+
 PASSED_RUN = {"timed_out": False, "termination_reason": None}
 PASSED_TELEMETRY = {"failure": None, "peak_rss_bytes": 1024}
 
@@ -1077,11 +1278,11 @@ class QueryTimeoutContractTests(unittest.TestCase):
 class BenchExecMemoryLimitTests(unittest.TestCase):
     """Each GDC phase runs under the rung envelope; the Graph500 ladder keeps its ceiling."""
 
-    def run_benchexec(self, runner: Any) -> list[str]:
+    def run_benchexec(self, runner: Any, definition: str = gdc_rung.DEFINITION) -> list[str]:
         with tempfile.TemporaryDirectory(prefix="gdc-limit-") as raw:
             stage = Path(raw)
             (stage / "bin").mkdir()
-            (stage / "benchmark.xml").write_text("fixture", encoding="utf-8")
+            _stage_benchmark_xml(ROOT, stage, wall_seconds=60, definition=definition)
             executables = SimpleNamespace(benchexec_python=Path(sys.executable))
             identities = {"benchexec_python_sha256": digest_of(Path(sys.executable))}
             with patch("graphforge_bench.progressive_run.run_bounded") as execute:
@@ -1104,6 +1305,24 @@ class BenchExecMemoryLimitTests(unittest.TestCase):
         self.assertNotIn(
             "memlimit", (ROOT / "definitions" / f"{gdc_rung.DEFINITION}.xml").read_text()
         )
+
+    def test_each_profile_runs_its_staged_definition_under_the_same_envelope(self) -> None:
+        for profile in gdc_rung.CORE_PROFILES.values():
+            command = self.run_benchexec(gdc_rung.host_benchexec, profile.definition)
+            self.assertEqual(command[command.index("--rundefinition") + 1], profile.definition)
+            self.assertEqual(
+                command[command.index("--memorylimit") + 1],
+                str(gdc_rung.MEMORY_LIMIT_BYTES) + "B",
+            )
+
+    def test_a_staged_definition_outside_the_profiles_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="gdc-limit-") as raw:
+            stage = Path(raw)
+            _stage_benchmark_xml(
+                ROOT, stage, wall_seconds=60, definition="graphforge-progressive-qualification-v1"
+            )
+            with self.assertRaises(ControllerError):
+                gdc_rung.staged_definition(stage)
 
     def test_the_progressive_ladder_keeps_its_ceiling(self) -> None:
         command = self.run_benchexec(
@@ -1398,6 +1617,7 @@ class CardRenderingTests(unittest.TestCase):
                 "filesystem": "ext4",
                 "os": "Ubuntu 26.04",
             },
+            "core_profile": "16-core",
             "graph": {
                 "nodes": 3774768,
                 "edges": 16518947,
@@ -1462,7 +1682,9 @@ class CardRenderingTests(unittest.TestCase):
         self.assertEqual(list(validator.iter_errors(card)), [])
         text = render_card(card)
         self.assertIn(
-            "Hardware:     OVHC-AGENCY — 16 cores, 125 GiB, NVMe ext4, Ubuntu 26.04\n", text
+            "Hardware:     OVHC-AGENCY — 16 cores, 125 GiB, NVMe ext4, Ubuntu 26.04; "
+            "16-core profile\n",
+            text,
         )
         self.assertIn(
             "Graph:        3,774,768 nodes / 16,518,947 edges loaded (LDBC published: 3,774,768 / "

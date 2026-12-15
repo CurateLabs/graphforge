@@ -11,6 +11,10 @@ check. The card carries the LDBC fair-use label, the one-line variance from the
 specification, every variance (rewrites, spec variances, reference readings,
 count discrepancies) and the CC-BY 4.0 attribution.
 
+A card names the host core profile its rungs ran under and is never built from
+a ladder whose results mix profiles (``core_profile_mixed``): rungs measured on
+different core counts are not comparable.
+
 Graphalytics has its own metric shape: per-algorithm processing time ``Tp``
 (the mean of three driver-clock runs), the shared load time ``Tl``, and EVPS,
 ``(vertices + edges) / Tp``. Makespan is labelled not measured, with the
@@ -87,6 +91,12 @@ def _results(spec: LadderSpec, output_dir: Path) -> list[Mapping[str, Any]]:
             raise CardError(
                 "diagnostic_run",
                 f"{path.name} is {result['claim']}: a diagnostic run is never card evidence",
+            )
+        if results and result["core_profile"] != results[0]["core_profile"]:
+            raise CardError(
+                "core_profile_mixed",
+                f"{path.name} ran under {result['core_profile']}, earlier rungs under "
+                f"{results[0]['core_profile']}: profiles are never compared as like for like",
             )
         results.append(result)
         if result["status"] != "passed" and not _unpinned(result):
@@ -251,6 +261,7 @@ def build_card(spec: LadderSpec, output_dir: Path) -> dict[str, Any]:
         "fair_use_label": FAIR_USE_LABEL,
         "variance_line": spec.document["variance_line"],
         "hardware": headline["host"],
+        "core_profile": headline["core_profile"],
         "graph": {
             "nodes": nodes,
             "edges": edges,
@@ -399,7 +410,7 @@ def render_card(card: Mapping[str, Any]) -> str:
             "Hardware",
             f"{hardware['label']} — {hardware['cores']} cores, "
             f"{hardware['memory_bytes'] // 1024**3} GiB, {hardware['storage_medium']} "
-            f"{hardware['filesystem']}, {hardware['os']}",
+            f"{hardware['filesystem']}, {hardware['os']}; {card['core_profile']} profile",
         ),
         _line("Graph", _graph_line(card["graph"])),
         _line(
