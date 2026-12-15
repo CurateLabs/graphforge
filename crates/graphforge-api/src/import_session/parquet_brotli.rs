@@ -278,8 +278,9 @@ fn decode_with_budget<R: Read>(
         BoundedAlloc::new(shared),
         BoundedAlloc::new(shared),
     );
-    // BrotliState's context-map constructor does not check its allocation.
-    // Never call Read after its denial, even for an empty expected output.
+    // brotli-decompressor 6.4's constructor allocates nothing, but a decoder
+    // whose construction was denied any allocation must never call Read, even
+    // for an empty expected output.
     check(shared)?;
     let mut written = 0;
     while written < output.len() {
