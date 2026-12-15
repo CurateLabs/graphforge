@@ -87,7 +87,11 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
 
-/// The counters are process-wide, so the tests that read them do not overlap.
+/// Held by every test in this binary for its whole body. The counters count
+/// every thread's allocations, and `cargo test`, which the coverage build uses,
+/// runs this binary's tests as threads of one process (nextest runs one per
+/// process): a test building its fixture beside another's measured walk would
+/// add that fixture to the walk's peak (#2415).
 static SERIAL: Mutex<()> = Mutex::new(());
 
 fn serial() -> MutexGuard<'static, ()> {
@@ -200,13 +204,13 @@ fn bounds(shape: Shape, max_spanning_degree: u64) -> Bounds {
 
 /// Walk `source` and check its peak live heap against the stated bound.
 /// `max_spanning_degree` is the degree of the widest row that crosses shards.
-/// Returns the walk's peak and the bounds it was held to.
+/// Returns the walk's peak and the bounds it was held to. The caller holds
+/// [`SERIAL`].
 fn assert_walk_is_bounded(
     shape: Shape,
     source: &CsrIndex,
     max_spanning_degree: u64,
 ) -> (u64, Bounds) {
-    let _guard = serial();
     let directory = TempDir::new().unwrap();
     let path = directory.path().join("WALK.out.csr");
     write_sharded_csr(&path, source, shape.shard_edges).unwrap();
@@ -270,11 +274,13 @@ fn assert_walk_is_bounded(
 
 #[test]
 fn walk_peak_live_heap_is_bounded_by_one_shard_when_no_row_spans_shards() {
+    let _serial = serial();
     assert_walk_is_bounded(COMPRESSIBLE, &csr(COMPRESSIBLE, None), 0);
 }
 
 #[test]
 fn walk_peak_live_heap_is_bounded_by_one_shard_plus_the_widest_spanning_row() {
+    let _serial = serial();
     // 16,384 entries over 4,096-entry shards: the hub crosses at least four.
     const HUB_DEGREE: u64 = 16_384;
     let hub = Some((COMPRESSIBLE.nodes / 2, HUB_DEGREE));
@@ -283,6 +289,7 @@ fn walk_peak_live_heap_is_bounded_by_one_shard_plus_the_widest_spanning_row() {
 
 #[test]
 fn weakly_compressible_shards_exceed_the_one_encoded_copy_bound() {
+    let _serial = serial();
     let (peak, bounds) =
         assert_walk_is_bounded(WEAKLY_COMPRESSIBLE, &csr(WEAKLY_COMPRESSIBLE, None), 0);
     eprintln!(
