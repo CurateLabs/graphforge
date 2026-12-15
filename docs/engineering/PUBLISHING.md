@@ -54,9 +54,11 @@ make publish-dry-run   # package every crate in publish order without uploading
 The publish job runs only for a tag push and needs the wheels, sdist, npm tarballs, and crate
 packaging jobs from the same run. The tag must equal `v<workspace version>`, and Cargo, Python,
 Node, CLI, and skills versions must agree (`set_release_version.py --check`). npm and crates.io
-writes use trusted publishing (GitHub Actions OIDC; npm with provenance); PyPI uses
-`uv publish`. A crate name that has never been published is uploaded with the repository
-secret `CARGO_REGISTRY_TOKEN`, because crates.io Trusted Publishing cannot create a crate.
+writes use different credentials on Groundbox: crates.io uses trusted publishing
+(GitHub Actions OIDC), while npm uses the `release` environment secret `NPM_TOKEN`
+as `NODE_AUTH_TOKEN` and publishes without provenance. PyPI uses `uv publish`.
+A crate name that has never been published is uploaded with the repository secret
+`CARGO_REGISTRY_TOKEN`, because crates.io Trusted Publishing cannot create a crate.
 
 Required TESTING.md gates (TCK, applicable contract gates) are enforced by `CI Gate` on the PR
 that lands the release commit on `main`; the tag run does not repeat them.

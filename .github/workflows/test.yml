@@ -22,6 +22,11 @@ env:
   CARGO_INCREMENTAL: 0
   CARGO_PROFILE_DEV_DEBUG: 0
   CARGO_PROFILE_TEST_DEBUG: 0
+  # The workspace links hundreds of test executables of about 300 MB each, a
+  # third of it symbol tables, which filled the runner's disk. Panics still
+  # report their file and line without symbols.
+  CARGO_PROFILE_DEV_STRIP: symbols
+  CARGO_PROFILE_TEST_STRIP: symbols
 
 jobs:
   changes:
@@ -182,7 +187,9 @@ jobs:
       # The custom-harness targets (cucumber BDD, allocation probe) cannot
       # answer nextest's --list protocol; they run in the next job.
       - name: Rust workspace tests (nextest)
-        run: make test-rust
+        run: |
+          df -h .
+          make test-rust
 
   # Everything the nextest lane cannot run: the custom-harness targets, the
   # doctests, and the test targets gated behind non-default features. It runs

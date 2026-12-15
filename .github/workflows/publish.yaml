@@ -490,6 +490,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # master
         with:
           toolchain: "1.96.0"
+      # Groundbox points crates-io at its own mirror in ~/.cargo/config.toml.
+      # `cargo package` and `cargo publish` refuse a replaced crates-io, and
+      # Cargo finds that file from the checkout even with another CARGO_HOME.
+      - name: Use crates.io directly
+        run: rm -f ~/.cargo/config.toml
       - name: Cache Cargo registry
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -533,6 +538,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # master
         with:
           toolchain: "1.96.0"
+      # `cargo publish` refuses the Groundbox mirror; see the crates job.
+      - name: Use crates.io directly
+        run: rm -f ~/.cargo/config.toml
       - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
       # registry-url writes the .npmrc that reads NODE_AUTH_TOKEN.
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -637,6 +645,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # master
         with:
           toolchain: "1.96.0"
+      # The mirror may not serve a just-published crate; see the crates job.
+      - name: Use crates.io directly
+        run: rm -f ~/.cargo/config.toml
       - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
