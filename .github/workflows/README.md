@@ -30,40 +30,33 @@ Wall-clock targets live in
 `publish.yaml` is the whole release path: one workflow builds, publishes, and
 verifies a release. See `RELEASING.md` and the `publish.yaml` section below.
 
-Linux jobs run on the pinned `blacksmith-4vcpu-ubuntu-2404` image. The CI Gate
-Rust test lane is Cargo with nextest (`Rust Tests`, ADR 0048). It is the only
-Test Suite job that mounts a `target/` sticky disk: one shared volume keyed by
-the toolchain. The job-isolated PR Cargo volumes that #4 retired stay retired. Registry and pnpm dependencies still use
-the colocated cache through upstream `actions/cache@v6` and `actions/setup-node`.
-`publish.yaml` mounts no sticky disk; its build lanes use the colocated
-registry cache. Where a lane does mount a `target/` volume, use a sticky disk,
-not `actions/cache` blobs.
+Every job except CodSpeed's `codspeed-macro` runs on a fixed-size Groundbox
+runner (#2417): Linux x86-64 on `groundbox-<N>vcpu-ubuntu-2404`, Linux arm64 on
+`groundbox-4vcpu-ubuntu-2404-arm`, Windows on `groundbox-windows-<N>vcpu`, and
+macOS (Apple silicon) on `groundbox-macos`. Each job keeps the vCPU count and
+OS it had before the move; sizes change deliberately, so no job uses an
+auto-sized `groundbox-auto-*` label. `.github/actionlint.yaml` lists the labels
+in use.
 
-### Blacksmith-first CI storage policy
-
-These rules apply (the earlier GitHub Actions cache-era bans blocked build speed):
+### CI storage policy
 
 | Allowed | Purpose |
 | --- | --- |
-| `useblacksmith/stickydisk` for `target/`, optional `.sccache`, large trees | Persist compile products across runs (~3s mount) |
-| Upstream `actions/cache@v6` for `~/.cargo/registry` + git (and pnpm/uv) | Colocated Blacksmith cache; exact lockfile keys |
-| Local `sccache` with `SCCACHE_DIR` on a sticky disk | Cross-crate compile cache without GHA-backend maturin sccache |
-| Bigger Blacksmith runners for release build cells | Linux 8/16 vCPU; larger macOS/Windows when needed |
+| Upstream `actions/cache@v6` for `~/.cargo/registry` + git (and pnpm/uv) | Exact lockfile keys; Groundbox keeps Linux and macOS caches on the runner host |
+| Bigger runners for release build cells | Linux 8/16 vCPU; larger macOS/Windows when needed |
 
 | Still forbidden | Why |
 | --- | --- |
-| Putting `target/` into `actions/cache` blobs | Wrong tool — use sticky disks |
-| Maturin-action `sccache: true` (GHA-integrated) | Prefer sticky `SCCACHE_DIR` / sticky `target/` |
+| Putting `target/` into `actions/cache` blobs | Multi-gigabyte blobs; restoring them is no substitute for a persistent volume |
+| Maturin-action `sccache: true` (GHA-integrated) | Depends on the GitHub cache backend |
 | Unbounded artifact uploads | Keep consumer-driven retention (`publish.yaml` keeps build artifacts 7 days) |
 
-Every Linux Test Suite job that compiles the workspace (Rust Tests, the
-harness/doc/feature job, the feature boundary, the bindings, and the benchmark
-harness) mounts its own sticky `target/` disk, keyed by job and toolchain. The
-Windows storage job does not. macOS/Windows release build cells use larger
-Blacksmith runners + colocated registry cache.
+Groundbox documents no persistent volume like the Blacksmith sticky disks
+these lanes used to mount, so every job that compiles the workspace starts from an
+empty `target/`. Cargo still restores the registry from `actions/cache`.
 
-macOS runners cost forty times Linux runners per minute (`$0.16` against
-`$0.004` for 4 vCPU), so no recurring workflow uses one. `publish.yaml` builds
+macOS runners cost about seven times a 4 vCPU Linux runner per minute
+(`$0.05` against `$0.007` on Groundbox), so no recurring workflow uses one. `publish.yaml` builds
 the macOS wheel and addons only on a release tag or a pull request that touches
 the release path.
 
@@ -81,7 +74,7 @@ the release path.
   `cargo test --workspace --locked`). Rust test data (TCK features, goldens,
   snapshots, fixtures, reference docs) also runs `Rust Tests`. The
   same Rust classification also runs native filesystem publication/admission
-  tests on `blacksmith-4vcpu-windows-2025`, including the project-root lock
+  tests on `groundbox-windows-4vcpu`, including the project-root lock
   tests. The Windows lane also exercises mapped semantic routes, legacy CAS
   translation, reserved-route adjacency/deletion, lazy stream isolation, and full
   and projected portable export/import/reopen through the Rust facade. Linux
@@ -125,7 +118,7 @@ harness tests and the tiny and ownership-growth lifecycle producer against a
 Cargo-built `gf`. When any crate changes, `Windows Storage`
 runs the native project-root lock, exact filesystem primitive, NTFS admission,
 and real publication-kill/fault-oracle cross-checks on
-`blacksmith-4vcpu-windows-2025`. Linux executes the same storage unit suite
+`groundbox-windows-4vcpu`. Linux executes the same storage unit suite
 through `Rust Tests`. These platform jobs record actual subprocess/handle
 observations; the simulator does not stand in for native evidence.
 

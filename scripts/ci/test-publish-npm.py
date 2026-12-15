@@ -116,7 +116,9 @@ with tempfile.TemporaryDirectory() as raw:
         "curatelabs-graphforge-agent-skills-x.tgz",
         "curatelabs-graphforge-protocol-wasm-x.tgz",
     ], commands
-    assert all(command[-2:] == ["--tag", tag] and "--provenance" in command for command in commands)
+    assert all(
+        command[-2:] == ["--tag", tag] and "--provenance" not in command for command in commands
+    )
 
     # The workflow passes a relative directory (`dist-npm`). npm must still
     # receive a file path, not `dir/file.tgz`, which it parses as a GitHub
