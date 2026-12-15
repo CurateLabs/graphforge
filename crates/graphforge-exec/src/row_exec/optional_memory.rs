@@ -85,6 +85,30 @@ impl Collected {
     }
 }
 
+/// The collected inner rows, kept as their original batches. The join reads
+/// keys and output rows from them in place; no concatenated copy coexists.
+pub(super) struct Inner {
+    batches: Vec<RecordBatch>,
+    /// The first row of every batch, then the total row count.
+    starts: Vec<usize>,
+    borrowed: Vec<usize>,
+}
+impl Inner {
+    pub(super) fn rows(&self) -> usize {
+        self.starts.last().copied().unwrap_or(0)
+    }
+    /// The batch holding a row of the inner side, and the row within it.
+    pub(super) fn locate(&self, row: usize) -> (usize, usize) {
+        locate(&self.starts, row)
+    }
+}
+pub(super) fn locate(starts: &[usize], row: usize) -> (usize, usize) {
+    // The last batch starting at or before `row`; empty batches share their
+    // successor's start and are skipped.
+    let batch = starts.partition_point(|&start| start <= row) - 1;
+    (batch, row - starts[batch])
+}
+
 impl Budget {
     pub(super) fn new(context: &TaskContext) -> Self {
         Self(MemoryConsumer::new("OptionalMatch").register(context.memory_pool()))
@@ -218,26 +242,13 @@ impl Budget {
         self.admit(handle_bytes(batches)?)
     }
     pub(super) fn concat(&self, collected: Collected, schema: &SchemaRef) -> Result<RecordBatch> {
-        if !collected.borrowed.is_empty() {
-            return Err(refused("borrowed concat requires retained outer"));
-        }
-        let (batch, borrowed) = self.concat_retained(collected, schema, None)?;
-        debug_assert!(borrowed.is_empty());
-        Ok(batch)
-    }
-    fn concat_retained(
-        &self,
-        collected: Collected,
-        schema: &SchemaRef,
-        outer: Option<&RecordBatch>,
-    ) -> Result<(RecordBatch, Vec<usize>)> {
-        collected.validate_borrowed(schema, outer)?;
+        collected.validate_borrowed(schema, None)?;
         let Collected {
             mut batches,
             bytes,
             mapped,
             payload,
-            borrowed,
+            borrowed: _,
         } = collected;
         debug_assert!(
             mapped.is_none() && payload.is_none(),
@@ -246,16 +257,12 @@ impl Budget {
         if batches.len() == 1 {
             let batch = batches.pop().expect("one collected batch");
             drop(batches);
-            let shared = borrowed.iter().try_fold(0, |sum, &bytes| add(sum, bytes))?;
-            let owned = batch_bytes(&batch)?
-                .checked_sub(shared)
-                .ok_or_else(|| refused("concat borrowed accounting underflow"))?;
             self.release(
                 bytes
-                    .checked_sub(owned)
+                    .checked_sub(batch_bytes(&batch)?)
                     .ok_or_else(|| refused("concat owned accounting underflow"))?,
             );
-            return Ok((batch, borrowed));
+            return Ok(batch);
         }
         if batches.is_empty() {
             let envelope = schema_bound(schema, 0)?;
@@ -267,7 +274,7 @@ impl Budget {
                 return Err(refused("empty concat exceeded its admitted envelope"));
             }
             self.release(add(bytes, envelope - actual)?);
-            return Ok((batch, borrowed));
+            return Ok(batch);
         }
         let rows = batches
             .iter()
@@ -289,7 +296,7 @@ impl Budget {
             .collect();
         let mut remaining = bytes;
         let mut columns = Vec::with_capacity(schema.fields().len());
-        for column_index in 0..schema.fields().len() {
+        for _ in 0..schema.fields().len() {
             let arrays: Vec<_> = inputs
                 .iter_mut()
                 .map(|input| input.next().expect("validated batch column count"))
@@ -297,9 +304,6 @@ impl Budget {
             let source = arrays
                 .iter()
                 .try_fold(0, |bytes, array| add(bytes, array.get_array_memory_size()))?;
-            let source = source
-                .checked_sub(borrowed.get(column_index).copied().unwrap_or(0))
-                .ok_or_else(|| refused("concat borrowed source accounting underflow"))?;
             let envelope = arrays::concat(&arrays)?;
             self.admit(envelope)
                 .map_err(|error| error.context("OptionalMatch concat"))?;
@@ -324,10 +328,52 @@ impl Budget {
             &arrow::array::RecordBatchOptions::new().with_row_count(Some(rows)),
         )?;
         self.release(add(remaining, scratch)?);
-        let ledger_bytes = mul(borrowed.capacity(), std::mem::size_of::<usize>())?;
-        drop(borrowed);
-        self.release(ledger_bytes);
-        Ok((batch, Vec::new()))
+        Ok(batch)
+    }
+    /// Keep the inner side's collected batches for the join. Their existing
+    /// charge stays; only the row-start index is new.
+    fn retain(
+        &self,
+        collected: Collected,
+        schema: &SchemaRef,
+        outer: &RecordBatch,
+    ) -> Result<Inner> {
+        collected.validate_borrowed(schema, Some(outer))?;
+        let Collected {
+            batches,
+            mapped,
+            payload,
+            borrowed,
+            ..
+        } = collected;
+        debug_assert!(
+            mapped.is_none() && payload.is_none(),
+            "mapped ownership must reach join before retain"
+        );
+        if batches
+            .iter()
+            .any(|batch| batch.num_columns() != schema.fields().len())
+        {
+            return Err(refused("inner batch column count mismatch"));
+        }
+        let count = add(batches.len(), 1)?;
+        self.admit(mul(count, std::mem::size_of::<usize>())?)
+            .map_err(|error| error.context("OptionalMatch inner"))?;
+        let mut starts = Vec::new();
+        starts
+            .try_reserve_exact(count)
+            .map_err(|_| refused("inner row index allocation failed"))?;
+        let mut rows = 0;
+        starts.push(rows);
+        for batch in &batches {
+            rows = add(rows, batch.num_rows())?;
+            starts.push(rows);
+        }
+        Ok(Inner {
+            batches,
+            starts,
+            borrowed,
+        })
     }
     pub(super) fn indexes(&self, rows: usize) -> Result<()> {
         // Both Vecs plus nullable UInt32 conversion coexist. The plain u32 Vec
@@ -343,7 +389,7 @@ impl Budget {
     }
     pub(super) fn index(
         &self,
-        inner: &RecordBatch,
+        inner: &[RecordBatch],
         outer: &RecordBatch,
         keys: &[(usize, usize)],
         null_safe: bool,
@@ -356,7 +402,7 @@ impl Budget {
         keys: &[(usize, usize)],
     ) -> Result<usize> {
         self.index_work(
-            outer,
+            std::slice::from_ref(outer),
             outer,
             keys.iter().map(|&(index, _)| (index, index)),
             true,
@@ -370,7 +416,7 @@ impl Budget {
         inner_columns: &[usize],
     ) -> Result<usize> {
         self.index_work(
-            inner,
+            std::slice::from_ref(inner),
             outer,
             outer_columns
                 .iter()
@@ -381,7 +427,7 @@ impl Budget {
     }
     fn index_work(
         &self,
-        inner: &RecordBatch,
+        inner: &[RecordBatch],
         outer: &RecordBatch,
         keys: impl ExactSizeIterator<Item = (usize, usize)>,
         null_safe: bool,
@@ -394,18 +440,21 @@ impl Budget {
         // The index retains source row ordinals, not cloned ScalarValues.
         // Both a probe and one collision candidate can coexist. Their exact
         // canonical keys and recursive hash scratch are admitted before either
-        // conversion; the original Arrow inputs remain fully charged.
+        // conversion; the original Arrow inputs remain fully charged. An inner
+        // side held as several batches takes each bound from its largest batch.
         let mut owned = 0;
         let mut scratch = 0;
         for (outer_index, inner_index) in keys {
-            let left = outer.column(outer_index).as_ref();
-            let right = inner.column(inner_index).as_ref();
             if null_safe {
-                owned = add(owned, add(arrays::scalar(left)?, arrays::scalar(right)?)?)?;
-                scratch = add(
-                    scratch,
-                    add(arrays::hash_scratch(left)?, arrays::hash_scratch(right)?)?,
-                )?;
+                let left = outer.column(outer_index).as_ref();
+                let (mut right_owned, mut right_scratch) = (0, 0);
+                for batch in inner {
+                    let right = batch.column(inner_index).as_ref();
+                    right_owned = right_owned.max(arrays::scalar(right)?);
+                    right_scratch = right_scratch.max(arrays::hash_scratch(right)?);
+                }
+                owned = add(owned, add(arrays::scalar(left)?, right_owned)?)?;
+                scratch = add(scratch, add(arrays::hash_scratch(left)?, right_scratch)?)?;
             }
         }
         let vectors = mul(

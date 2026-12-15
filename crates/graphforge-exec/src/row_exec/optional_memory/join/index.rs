@@ -5,7 +5,7 @@ use std::hash::BuildHasher;
 use datafusion::common::Result;
 
 use super::super::{Budget, add, mul, refused, table_bytes};
-use super::KeySource;
+use super::{KeySource, Keys};
 
 pub(in crate::row_exec::optional_memory) struct Index<S> {
     buckets: HashMap<u64, Vec<usize>>,
@@ -15,7 +15,7 @@ pub(in crate::row_exec::optional_memory) struct Index<S> {
 
 impl<S: BuildHasher> Index<S> {
     pub(in crate::row_exec::optional_memory) fn build(
-        source: KeySource<'_>,
+        source: impl Keys,
         null_safe: bool,
         budget: &Budget,
         hasher: S,
@@ -33,7 +33,7 @@ impl<S: BuildHasher> Index<S> {
     }
 
     fn build_rows(
-        source: KeySource<'_>,
+        source: impl Keys,
         null_safe: bool,
         budget: &Budget,
         hasher: S,
@@ -44,7 +44,7 @@ impl<S: BuildHasher> Index<S> {
             hasher,
             bytes: 0,
         };
-        if source.columns.is_empty() {
+        if source.width() == 0 {
             return Ok(result);
         }
         let mut table = 0;
@@ -103,7 +103,7 @@ impl<S: BuildHasher> Index<S> {
         &self,
         outer: KeySource<'_>,
         row: usize,
-        inner: KeySource<'_>,
+        inner: impl Keys,
         null_safe: bool,
         mut matched: impl FnMut(usize) -> Result<()>,
     ) -> Result<()> {
@@ -126,9 +126,9 @@ impl<S: BuildHasher> Index<S> {
 
     pub(in crate::row_exec::optional_memory) fn first(
         &self,
-        probe: KeySource<'_>,
+        probe: impl Keys,
         row: usize,
-        source: KeySource<'_>,
+        source: impl Keys,
         null_safe: bool,
     ) -> Result<Option<usize>> {
         let Some(key) = probe.key(row, null_safe)? else {
@@ -219,7 +219,12 @@ mod tests {
             )
             .unwrap();
         budget
-            .index(&inner, &outer, &[(0, 0), (1, 1)], true)
+            .index(
+                std::slice::from_ref(&inner),
+                &outer,
+                &[(0, 0), (1, 1)],
+                true,
+            )
             .unwrap();
         let index = Index::build(
             KeySource {

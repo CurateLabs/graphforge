@@ -9,7 +9,7 @@ use arrow::array::{Array, FixedSizeBinaryArray, UInt32Array, UInt64Array};
 use datafusion::common::{DataFusionError, Result};
 
 use super::super::{OptionalConfig, OptionalJoinKey};
-use super::{Budget, Collected, add, refused};
+use super::{Budget, Collected, Inner, add, refused};
 use arrow::array::RecordBatch;
 
 fn key(
@@ -51,6 +51,14 @@ fn key(
     Ok(Some(values))
 }
 
+/// Rows whose join keys an [`Index`] stores and compares by ordinal.
+pub(super) trait Keys: Copy {
+    /// The number of key columns.
+    fn width(self) -> usize;
+    fn len(self) -> usize;
+    fn key(self, row: usize, null_safe: bool) -> Result<Option<Vec<OptionalJoinKey>>>;
+}
+
 /// A compact inner row may name its original key in the retained outer batch.
 #[derive(Clone, Copy)]
 pub(super) struct KeySource<'a> {
@@ -73,6 +81,63 @@ impl KeySource<'_> {
         key(self.batch, self.columns, row, null_safe)
     }
 }
+impl Keys for KeySource<'_> {
+    fn width(self) -> usize {
+        self.columns.len()
+    }
+    fn len(self) -> usize {
+        KeySource::len(self)
+    }
+    fn key(self, row: usize, null_safe: bool) -> Result<Option<Vec<OptionalJoinKey>>> {
+        KeySource::key(self, row, null_safe)
+    }
+}
+
+/// Inner keys read in place from the collected batches.
+#[derive(Clone, Copy)]
+struct InnerKeys<'a> {
+    inner: &'a Inner,
+    columns: &'a [usize],
+}
+impl Keys for InnerKeys<'_> {
+    fn width(self) -> usize {
+        self.columns.len()
+    }
+    fn len(self) -> usize {
+        self.inner.rows()
+    }
+    fn key(self, row: usize, null_safe: bool) -> Result<Option<Vec<OptionalJoinKey>>> {
+        let (batch, row) = self.inner.locate(row);
+        key(&self.inner.batches[batch], self.columns, row, null_safe)
+    }
+}
+
+/// The inner side's keys: mapped to retained outer rows, or the inner batches.
+#[derive(Clone, Copy)]
+enum InnerSource<'a> {
+    Mapped(KeySource<'a>),
+    Batches(InnerKeys<'a>),
+}
+impl Keys for InnerSource<'_> {
+    fn width(self) -> usize {
+        match self {
+            Self::Mapped(source) => source.width(),
+            Self::Batches(source) => source.width(),
+        }
+    }
+    fn len(self) -> usize {
+        match self {
+            Self::Mapped(source) => source.len(),
+            Self::Batches(source) => source.len(),
+        }
+    }
+    fn key(self, row: usize, null_safe: bool) -> Result<Option<Vec<OptionalJoinKey>>> {
+        match self {
+            Self::Mapped(source) => source.key(row, null_safe),
+            Self::Batches(source) => source.key(row, null_safe),
+        }
+    }
+}
 
 fn row_index(value: usize) -> Result<u32> {
     u32::try_from(value).map_err(|_| refused("row index exceeds u32"))
@@ -88,16 +153,18 @@ pub(in crate::row_exec) fn join(
     let outer = budget.concat(outer, &cfg.outer_schema)?;
     let mapped = inner.mapped.take();
     let payload = inner.payload.take();
-    let (inner, borrowed) = budget.concat_retained(inner, &cfg.inner_schema, Some(&outer))?;
-    for batch in [&outer, &inner] {
-        row_index(batch.num_rows().saturating_sub(1))?;
+    // The collected batches are read in place. Concatenating them would hold
+    // a second copy of the inner side beside the first (#2425).
+    let inner = budget.retain(inner, &cfg.inner_schema, &outer)?;
+    for rows in [outer.num_rows(), inner.rows()] {
+        row_index(rows.saturating_sub(1))?;
     }
     // Retain the source authority while digest buckets refer to inner rows.
     // Only two temporary canonical keys coexist; collisions use exact equality.
     let index_bytes = if mapped.is_some() {
         budget.mapped_index(&outer, &cfg.join_keys)?
     } else {
-        budget.index(&inner, &outer, &cfg.join_keys, cfg.null_safe_keys)?
+        budget.index(&inner.batches, &outer, &cfg.join_keys, cfg.null_safe_keys)?
     };
     let outer_keys: Vec<_> = cfg.join_keys.iter().map(|&(outer, _)| outer).collect();
     let inner_keys: Vec<_> = cfg.join_keys.iter().map(|&(_, inner)| inner).collect();
@@ -106,20 +173,22 @@ pub(in crate::row_exec) fn join(
         columns: &outer_keys,
         mapped: None,
     };
-    let inner_source = KeySource {
-        batch: if mapped.is_some() { &outer } else { &inner },
-        columns: if mapped.is_some() {
-            &outer_keys
-        } else {
-            &inner_keys
-        },
-        mapped: mapped.as_deref(),
+    let inner_source = match mapped.as_deref() {
+        Some(rows) => InnerSource::Mapped(KeySource {
+            batch: &outer,
+            columns: &outer_keys,
+            mapped: Some(rows),
+        }),
+        None => InnerSource::Batches(InnerKeys {
+            inner: &inner,
+            columns: &inner_keys,
+        }),
     };
     let index = Index::build(inner_source, cfg.null_safe_keys, budget, RandomState::new())?;
     let mut rows = 0;
     for row in 0..outer.num_rows() {
         let count = if cfg.join_keys.is_empty() {
-            inner.num_rows()
+            inner.rows()
         } else {
             let mut count = 0;
             index.visit(outer_source, row, inner_source, cfg.null_safe_keys, |_| {
@@ -138,7 +207,7 @@ pub(in crate::row_exec) fn join(
     for row in 0..outer.num_rows() {
         let before = outer_take.len();
         if cfg.join_keys.is_empty() {
-            for inner_row in 0..inner.num_rows() {
+            for inner_row in 0..inner.rows() {
                 outer_take.push(row_index(row)?);
                 inner_take.push(Some(row_index(inner_row)?));
             }
@@ -179,13 +248,5 @@ pub(in crate::row_exec) fn join(
     }
     let outer_take = UInt32Array::from(outer_take);
     let inner_take = UInt32Array::from(inner_take);
-    for &column in &cfg.inner_keep_idx {
-        if column >= inner.num_columns() {
-            return Err(DataFusionError::Execution(format!(
-                "OptionalMatch inner_keep_idx {column} out of range ({} inner columns)",
-                inner.num_columns()
-            )));
-        }
-    }
-    output::Output::new(cfg, outer, inner, borrowed, outer_take, inner_take, budget)
+    output::Output::new(cfg, outer, inner, outer_take, inner_take, budget)
 }

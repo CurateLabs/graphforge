@@ -437,7 +437,9 @@ pub(super) fn scalar(array: &dyn Array) -> Result<usize> {
 }
 
 mod concat;
+mod interleave;
 pub(super) use concat::bytes as concat;
+pub(super) use interleave::{bytes as interleave, handles as interleave_handles};
 
 #[cfg(test)]
 mod tests {
