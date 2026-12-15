@@ -24,7 +24,7 @@ source: crates/graphforge-ir/tests/golden.rs
           {
             "expr": 3,
             "order": "Desc",
-            "nulls_first": false
+            "nulls_first": true
           }
         ]
       }

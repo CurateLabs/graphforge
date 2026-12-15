@@ -1021,14 +1021,7 @@ impl Binder {
             .iter()
             .map(|item| {
                 let expr = self.lower_expr(&item.expr, item.span, s);
-                SortKey {
-                    expr,
-                    order: match item.order {
-                        AstSortOrder::Ascending => SortOrder::Asc,
-                        AstSortOrder::Descending => SortOrder::Desc,
-                    },
-                    nulls_first: false,
-                }
+                cypher_sort_key(expr, item.order)
             })
             .collect();
         if !keys.is_empty() {
@@ -1046,14 +1039,7 @@ impl Binder {
             .iter()
             .map(|item| {
                 let rewritten = rewrite_grouping_refs(item.expr.clone(), bindings);
-                SortKey {
-                    expr: self.lower_expr(&rewritten, item.span, s),
-                    order: match item.order {
-                        AstSortOrder::Ascending => SortOrder::Asc,
-                        AstSortOrder::Descending => SortOrder::Desc,
-                    },
-                    nulls_first: false,
-                }
+                cypher_sort_key(self.lower_expr(&rewritten, item.span, s), item.order)
             })
             .collect::<Vec<_>>();
         if !keys.is_empty() {
@@ -1071,14 +1057,7 @@ impl Binder {
             .iter()
             .map(|item| {
                 let expr = rewrite_projection_alias_refs(item.expr.clone(), projections);
-                SortKey {
-                    expr: self.lower_expr(&expr, item.span, s),
-                    order: match item.order {
-                        AstSortOrder::Ascending => SortOrder::Asc,
-                        AstSortOrder::Descending => SortOrder::Desc,
-                    },
-                    nulls_first: false,
-                }
+                cypher_sort_key(self.lower_expr(&expr, item.span, s), item.order)
             })
             .collect::<Vec<_>>();
         if !rewritten.is_empty() {
@@ -2678,6 +2657,23 @@ fn check_duplicate_aliases(items: &[ReturnItem], s: &mut BinderState) {
                 format!("multiple result columns with the same name `{a}`"),
             ));
         }
+    }
+}
+
+/// The sort key for one `ORDER BY` item. openCypher orders `null` after every
+/// other value, so it sorts last ascending and first descending (#2395).
+fn cypher_sort_key(expr: ExprId, order: AstSortOrder) -> SortKey {
+    match order {
+        AstSortOrder::Ascending => SortKey {
+            expr,
+            order: SortOrder::Asc,
+            nulls_first: false,
+        },
+        AstSortOrder::Descending => SortKey {
+            expr,
+            order: SortOrder::Desc,
+            nulls_first: true,
+        },
     }
 }
 
