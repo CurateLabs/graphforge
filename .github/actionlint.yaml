@@ -1,10 +1,10 @@
 self-hosted-runner:
   labels:
-    - blacksmith-4vcpu-ubuntu-2404
-    - blacksmith-8vcpu-ubuntu-2404
-    - blacksmith-16vcpu-ubuntu-2404
-    - blacksmith-4vcpu-windows-2025
-    - blacksmith-8vcpu-windows-2025
-    - blacksmith-6vcpu-macos-15
-    - blacksmith-12vcpu-macos-15
+    - groundbox-4vcpu-ubuntu-2404
+    - groundbox-8vcpu-ubuntu-2404
+    - groundbox-16vcpu-ubuntu-2404
+    - groundbox-4vcpu-ubuntu-2404-arm
+    - groundbox-windows-4vcpu
+    - groundbox-windows-8vcpu
+    - groundbox-macos
     - codspeed-macro

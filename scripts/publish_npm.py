@@ -3,8 +3,11 @@
 
 The native packages go first, then the main package that depends on them, then
 the CLI, the agent skills, and the WebAssembly protocol validators. Re-running is
-safe: a package whose version is already on the registry is skipped. Publishing uses
-npm trusted publishing (OIDC) with provenance, so no token is read here.
+safe: a package whose version is already on the registry is skipped. npm reads its
+token from the ``.npmrc`` that ``actions/setup-node`` writes for ``NODE_AUTH_TOKEN``;
+no token is read here. Packages are published without provenance: npm accepts trusted
+publishing and provenance only from GitHub-hosted runners, and the release workflow
+runs on Groundbox (#2417).
 
 npm assigns the ``latest`` dist-tag whenever ``npm publish`` runs without
 ``--tag``, so the tag is always passed and always derived from the version: a
@@ -130,7 +133,6 @@ def publish(directory: Path, dist_tag: str) -> None:
             str(tarball.resolve()),
             "--access",
             "public",
-            "--provenance",
             "--tag",
             dist_tag,
         ]

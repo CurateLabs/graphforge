@@ -19,7 +19,9 @@ export F1_BSSPLIT_WRITES=${F1_BSSPLIT#*,}
   echo "# host state, $(date -u +%FT%TZ)"; uname -a; fio --version
   lscpu | grep -E "Model name|^CPU\(s\)|Thread|Core|Socket|L3"
   free -h; df -h "$F1_DIR"; findmnt -T "$F1_DIR" -no SOURCE,FSTYPE,OPTIONS || true
-  lsblk -o NAME,SIZE,TYPE,MOUNTPOINT,ROTA,MODEL || true; cat /proc/mdstat
+  lsblk -o NAME,SIZE,TYPE,MOUNTPOINT,ROTA,MODEL || true
+  # VMs without software RAID need not expose /proc/mdstat.
+  if [[ -r /proc/mdstat ]]; then cat /proc/mdstat || true; fi
   sudo -n mdadm --detail /dev/md3 || true
   for d in nvme0n1 nvme1n1 md3; do echo "$d scheduler: $(cat /sys/block/$d/queue/scheduler 2>/dev/null)"; done
   if [[ -r /sys/block/md3/queue/read_ahead_kb ]]; then
