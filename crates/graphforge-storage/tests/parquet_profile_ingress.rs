@@ -13,6 +13,7 @@ mod hostile;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard};
 
 use graphforge_storage::{
     PortableErrorCode, PortableLimits, PortableMode, PortableOutput, ProjectCapability,
@@ -57,6 +58,19 @@ unsafe impl GlobalAlloc for Counting {
     unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
         unsafe { System.dealloc(pointer, layout) };
     }
+}
+
+/// Held by every test in this binary for its whole body. [`tracked`] records
+/// every thread's allocations, and `cargo test`, which the coverage build uses,
+/// runs this binary's tests as threads of one process (nextest runs one per
+/// process), so another test's allocations would land in a tracked window
+/// (#2415).
+static SERIAL: Mutex<()> = Mutex::new(());
+
+fn serial() -> MutexGuard<'static, ()> {
+    SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Run `work` and return its result with the largest single allocation it made.
@@ -222,6 +236,7 @@ const HOSTILE_COUNT: u64 = 1 << 26;
 
 #[test]
 fn unfunded_parquet_pages_are_refused_at_verify_and_import_before_any_decode() {
+    let _serial = serial();
     let delta = hostile::string_file(
         Encoding::DELTA_LENGTH_BYTE_ARRAY,
         WriterVersion::PARQUET_1_0,
@@ -310,6 +325,7 @@ fn unfunded_parquet_pages_are_refused_at_verify_and_import_before_any_decode() {
 
 #[test]
 fn a_funded_graph_parquet_still_verifies_after_the_same_re_signing() {
+    let _serial = serial();
     let funded = hostile::string_file(Encoding::PLAIN, WriterVersion::PARQUET_1_0, 64);
     let directory = tempfile::tempdir().unwrap();
     let (package, _generation, _project) = hostile_package(&funded, directory.path());
