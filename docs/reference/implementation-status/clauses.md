@@ -160,7 +160,7 @@ Implementation status of OpenCypher query clauses in GraphForge.
 **Features:**
 - ✅ ASC/DESC ordering
 - ✅ Multiple sort keys
-- ✅ NULL ordering (nulls last)
+- ✅ NULL ordering (nulls last ascending, first descending)
 - ✅ Works with expressions
 - ✅ Integration with RETURN and WITH
 
