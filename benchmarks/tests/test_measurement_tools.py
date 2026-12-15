@@ -200,9 +200,15 @@ fi
     ]
 
 
-def fio_isolates_data_and_fails_truthfully(tmp_path, fail):
+def fio_isolates_data_and_fails_truthfully(tmp_path, fail, mdstat_missing):
     bins = tmp_path / "bin"
     bins.mkdir()
+    if mdstat_missing:
+        executable(
+            bins / "cat",
+            '[[ "${1:-}" == /proc/mdstat ]] && { echo "no software RAID" >&2; exit 1; }\n'
+            'exec /bin/cat "$@"',
+        )
     executable(bins / "sudo", "cat >/dev/null")
     executable(bins / "sync", "exit 0")
     helper = executable(bins / "quiet", "echo QUIET")
@@ -298,7 +304,12 @@ class MeasurementToolTests(unittest.TestCase):
 
     def test_fio_isolates_data_and_fails_truthfully(self):
         for fail in ("0", "1"):
-            self.run_case(fio_isolates_data_and_fails_truthfully, fail=fail)
+            for mdstat_missing in (False, True):
+                self.run_case(
+                    fio_isolates_data_and_fails_truthfully,
+                    fail=fail,
+                    mdstat_missing=mdstat_missing,
+                )
 
 
 if __name__ == "__main__":

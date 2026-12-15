@@ -1048,8 +1048,10 @@ schema independently, and uploads the sanitized document even when admission
 fails. An uploaded disqualification is diagnostic evidence, never a green
 qualification or a masked workflow success.
 
-The hosted workflow evaluates bare Blacksmith and GitHub-hosted Ubuntu 24.04 as
-separate explicit authorities. Both install BenchExec from the official
+The retired hosted workflow evaluated bare Blacksmith and GitHub-hosted Ubuntu
+24.04 as separate explicit authorities; hosted runners, Groundbox included, are
+now disqualified as admission hosts and the gate has no workflow
+(`.github/workflows/README.md`). Both installed BenchExec from the official
 SoSy-Lab Ubuntu PPA so its package-managed one-time cgroup setup is the system
 authority. A
 hard `python3 -m benchexec.check_cgroups` preflight runs before the identical

@@ -378,7 +378,8 @@ and are not kept in the repository.
 
 **Method.**
 
-- **Runner and toolchain:** `blacksmith-4vcpu-ubuntu-2404`, Rust 1.96.0,
+- **Runner and toolchain:** `blacksmith-4vcpu-ubuntu-2404` when measured (CI
+  now runs on `groundbox-4vcpu-ubuntu-2404`, #2417), Rust 1.96.0,
   cargo-nextest 0.9.145, `CARGO_INCREMENTAL=0`, and the dev/test profile with
   debug information off. Debug assertions and overflow checks stay on.
 - **Concurrent variant:** the three Rust gate commands in

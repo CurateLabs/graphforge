@@ -36,10 +36,23 @@ successful clone/open/reopen acceptance against an actual published project.
 Registry and repository settings are outside this repository; the workflow
 requires them but nothing here proves they are set.
 
-- crates.io, PyPI, and each of the nine npm packages name this repository,
-  workflow file `publish.yaml`, and environment `release` in their trusted
-  publishing settings. Renaming the file or the environment breaks publishing
-  until those settings change.
+- Every job runs on Groundbox runners (#2417), whose GitHub OIDC tokens carry
+  `runner_environment: self-hosted`.
+- crates.io and PyPI name this repository, workflow file `publish.yaml`, and
+  environment `release` in their trusted publishing settings. Renaming the file
+  or the environment breaks publishing until those settings change. Neither
+  registry's trusted publishing documentation restricts the runner type, and
+  neither verifies `runner_environment`: PyPI lists it among the unchecked
+  claims of its GitHub publisher, and crates.io does not read it. Both keep
+  trusted publishing on Groundbox.
+- npm accepts trusted publishing and provenance only from GitHub-hosted
+  runners (<https://docs.npmjs.com/trusted-publishers>), so npm packages are
+  published **without provenance**, with a token: the `release` environment
+  secret `NPM_TOKEN` must hold an npm granular access token with read and write
+  access to the `@curatelabs` packages (all nine, including any not yet
+  published) that can publish without an interactive 2FA prompt. The workflow
+  passes it as `NODE_AUTH_TOKEN`. The npm trusted publisher settings are no
+  longer used.
 - The `release` environment has the reviewers who approve a publish. The publish
   job pauses for that approval only if reviewers are configured.
 - Trusted Publishing on crates.io cannot create a crate. A crate name that has
@@ -64,8 +77,8 @@ published to crates.io. The package version moves with the release through
 `set_release_version.py`. It is published last, after the CLI and agent-skills, and is
 verified by `scripts/ci/protocol-wasm-packaged-smoke.mjs` against the packed
 tarball and again against the registry. Its first publication needs the
-package's trusted publisher registered like the other eight, before the first
-release candidate is uploaded (#1095 owns that registry operation).
+`NPM_TOKEN` to cover the package name before the first release candidate is
+uploaded (#1095 owns that registry operation).
 
 ## Development version
 

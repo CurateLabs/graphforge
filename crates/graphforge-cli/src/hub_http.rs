@@ -284,9 +284,10 @@ struct IdleTransport {
 
 impl IdleTransport {
     fn bound(&self, timeout: NextTimeout) -> NextTimeout {
+        // The inner transport applies ureq's per-read and per-write limits.
         NextTimeout {
             after: timeout.after.min(self.idle),
-            reason: timeout.reason,
+            ..timeout
         }
     }
 }
