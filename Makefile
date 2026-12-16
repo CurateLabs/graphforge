@@ -1,4 +1,4 @@
-.PHONY: help lint format type-check security workflow-lint license-check third-party-notices third-party-notices-check cargo-deny-licenses test test-rust test-python test-node test-protocol-wasm test-scripts check clean test-tck docstring-coverage test-network benchmark test-perf test-perf-xs test-perf-slow test-perf-large coverage coverage-rust coverage-python coverage-node coverage-quick coverage-report coverage-diff coverage-strict check-coverage check-coverage-rust check-coverage-python check-coverage-node check-patch-coverage test-durations test-analytics docs-serve docs-build docs-clean cargo-build codspeed-build codspeed-build-walltime codspeed-run bench-traversal bench-tck-scenarios tck-perf bench-fixed-hop-limit bench-fixed-hop-livejournal bench-embedded-performance bench-adjacency-200m native-consumers bulk-construction-conformance-check bulk-construction-conformance cargo-test cargo-check cargo-clippy cargo-fmt cargo-fmt-check clean-builds clean-builds-all pnpm-install pnpm-build install build release-version-check package-license-verify publish-dry-run
+.PHONY: help check-static pre-push hooks lint format type-check security workflow-lint license-check third-party-notices third-party-notices-check cargo-deny-licenses test test-rust test-python test-node test-protocol-wasm test-scripts check clean test-tck docstring-coverage test-network benchmark test-perf test-perf-xs test-perf-slow test-perf-large coverage coverage-rust coverage-python coverage-node coverage-quick coverage-report coverage-diff coverage-strict check-coverage check-coverage-rust check-coverage-python check-coverage-node check-patch-coverage test-durations test-analytics docs-serve docs-build docs-clean cargo-build codspeed-build codspeed-build-walltime codspeed-run bench-traversal bench-tck-scenarios tck-perf bench-fixed-hop-limit bench-fixed-hop-livejournal bench-embedded-performance bench-adjacency-200m native-consumers bulk-construction-conformance-check bulk-construction-conformance cargo-test cargo-check cargo-clippy cargo-fmt cargo-fmt-check clean-builds clean-builds-all pnpm-install pnpm-build install build release-version-check package-license-verify publish-dry-run
 
 help:  ## Show this help message
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | sort | awk 'BEGIN {FS = ":.*?## "}; {printf "\033[36m%-20s\033[0m %s\n", $$1, $$2}'
@@ -191,18 +191,28 @@ check-patch-coverage:  ## Validate patch coverage for changed files (90% thresho
 		echo "✅ Patch coverage meets 90% threshold"; \
 	fi
 
-check:  ## Format, lint, and static checks for every surface (no test run)
+check-static:  ## The checks CI runs: formatting, Python lint, workflow syntax, repository rules
 	cargo fmt --all -- --check
-	cargo clippy --workspace -- -D warnings
-	# Benches build only in the nightly CodSpeed workflow; compile them here so
-	# an API change that breaks one fails the PR, not the next nightly.
-	cargo check --workspace --benches --locked
-	uv run ruff format --check .
-	uv run ruff check .
-	uv run ty check
-	uv run bandit -q -c pyproject.toml -r crates/graphforge-bindings-py/python
+	uv run --only-group lint ruff format --check .
+	uv run --only-group lint ruff check .
 	scripts/check-workflows.sh
 	scripts/ci/repo-checks.sh
+
+check: check-static  ## Format, lint, and static checks for every surface (no test run)
+	cargo clippy --workspace -- -D warnings
+	# Benches build only in the CodSpeed workflow; compile them here so an API
+	# change that breaks one fails before the push.
+	cargo check --workspace --benches --locked
+	uv run ty check
+	uv run bandit -q -c pyproject.toml -r crates/graphforge-bindings-py/python
+
+# The quality gate: every test that runs on a contributor's machine. CI runs
+# only check-static, so a change is tested here or not at all.
+pre-push:  ## Run every test the change needs (ARGS=--all for every lane)
+	scripts/pre-push.sh $(ARGS)
+
+hooks:  ## Run the pre-push gate on every git push from this clone and its worktrees
+	git config core.hooksPath .githooks
 
 # Both binding targets need the native artifacts built from this tree first
 # (docs/development/agent-environment.md).

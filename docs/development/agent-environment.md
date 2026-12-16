@@ -81,7 +81,7 @@ acceptance evidence.
 `make cargo-test`, `make test`, `make test-unit`, `make test-tck`,
 `make test-rust`, `make test-python`, `make test-node`, and `make check`
 use the launcher.
-Linux PR binding and Rust test lanes use the same setup. For direct commands:
+The pre-push gate uses the same setup. For direct commands:
 
 ```bash
 python3 scripts/test_environment.py -- cargo test -p graphforge-api --lib
@@ -125,12 +125,41 @@ by hand once no process has the project open. These directories are not
 commit authority. In-memory instances keep their process-owned ephemeral roots
 and continue to work on tmpfs.
 
+## Pre-push gate
+
+`scripts/pre-push.sh` is the quality gate. `make hooks` installs it as the git
+pre-push hook for the clone and all its worktrees; `make pre-push` runs it by
+hand, and `make pre-push ARGS=--all` runs every lane whatever changed. CI runs
+only `make check-static`.
+
+The gate compares the commit with its merge base on `origin/main` and picks
+lanes from the changed paths. It refuses a tree with uncommitted changes,
+because it must test what is pushed, and records each tree that passes in
+`pre-push-passed` in the git directory so the same tree is not tested twice. A
+missing tool fails the gate.
+
+| Lane | Runs when | Needs |
+| --- | --- | --- |
+| Static checks, script self-tests, Rust, lean features | anything but prose changed | Rust, cargo-nextest, uv, pnpm, Node |
+| Python and Node bindings | anything but prose changed | also the `wasm32-unknown-unknown` target and `wasm-bindgen` (`scripts/ci/install-wasm-bindgen.sh "$HOME/.cargo"`) |
+| Benchmark harness | crates or `benchmarks/` | Rust, uv |
+| Documentation site | `docs/`, `docs-site/`, pnpm manifests | pnpm |
+| Licenses | `Cargo.lock` or license configuration | cargo-deny, cargo-about |
+| Agent skills | `packages/agent-skills/`, `project-skills/`, pnpm manifests | pnpm |
+| Pulumi, Terraform | `iac/`, `docs/contracts/`, the CLI and repository entry points | Pulumi; Go and Terraform |
+
+All lanes together build about 120 GB. Set `CARGO_TARGET_DIR` to share it between
+worktrees, and run one gate at a time.
+
+Windows storage tests need Windows. Run them with
+`gh workflow run windows-storage.yml --ref <branch>` for a change to
+`#[cfg(windows)]` code or storage publication.
+
 ## Rust test gate
 
-Cargo with nextest is the CI compile/test authority
-([ADR 0048](../adr/0048-cargo-is-the-ci-build-authority.md)). The CI Gate Rust
-lane is the `rust-tests` job in `.github/workflows/test.yml`; these are its
-commands, run from the repository root:
+Cargo with nextest is the compile/test authority
+([ADR 0048](../adr/0048-cargo-is-the-ci-build-authority.md)). These are the
+commands of the pre-push Rust lane, run from the repository root:
 
 ```bash
 python3 scripts/test_environment.py -- \
@@ -150,7 +179,7 @@ they run under `cargo test` instead. The last command runs a test target whose
 required feature is outside its package's default set, which the workspace run
 skips; any test target with a `required-features` outside the default set must
 be run with an explicit `--features` flag as shown above. Install nextest with
-`cargo install --locked cargo-nextest` (CI pins the version in the job). The
+`cargo install --locked cargo-nextest`. The
 lane uses the dev/test profile, which keeps debug assertions and overflow
 checks on; do not substitute a release profile.
 

@@ -206,11 +206,11 @@ rewrites them.
 
 ## Correctness gates versus stress observations
 
-There are four CI surfaces for concurrency and durability contracts:
+There are four test surfaces for concurrency and durability contracts:
 
 1. **Required concurrency tests** — the deterministic Rust cases run in
-   `Test Suite / Rust Tests`, and the Python and Node parity cases run with the
-   full binding suites in `Test Suite / Python and Node Bindings`.
+   the pre-push Rust lane, and the Python and Node parity cases run with the
+   full binding suites in the pre-push bindings lane.
    Barriers/channels/failpoints coordinate interleavings.
    Timing sleeps, ignored tests, and probabilistic retries are forbidden. These
    tests run whenever Rust or binding surfaces change and must stay green for

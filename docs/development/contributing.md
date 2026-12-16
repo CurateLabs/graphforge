@@ -57,18 +57,15 @@ See [Installation](../guide/installation.md) for the published-package path.
 
 ### Before Pushing Code
 
-**Run the targeted tests for the changed surface, then `make check` before pushing:**
+Run `make hooks` once per clone. `git push` then runs the pre-push gate: static
+checks, then every test lane the changed paths need. `make pre-push` runs it by
+hand. CI repeats only the static checks (`make check-static`), so this gate is
+where a change is tested.
 
-```bash
-cargo fmt --all -- --check
-cargo clippy --workspace -- -D warnings
-make check   # Python format/lint/type-check/security, workflow lint, repo-checks
-```
-
-`make check` mirrors the CI Lint job. For Rust: run `make test-rust` (or narrow
-with `make test-rust ARGS="-p <crate>"`). For Python/Node bindings: `make test-python`
-/ `make test-node`. The CI Gate Rust lane's exact nextest commands are in
-[agent-environment.md](agent-environment.md#rust-test-gate).
+While iterating, use the narrowest command: `make check` for static checks,
+`make test-rust ARGS="-p <crate>"` for Rust, `make test-python` and
+`make test-node` for the bindings. The gate's lanes and the tools they need are
+in [agent-environment.md](agent-environment.md#pre-push-gate).
 
 ### Running Tests
 
@@ -100,8 +97,7 @@ Python type checking uses the pinned ty development dependency. `make type-check
 `make check`, and the local pre-commit `ty` hook use the same `pyproject.toml`
 configuration: Python 3.10 and the public binding package, including
 `_graphforge_rs.pyi`. Run `uv sync --locked --all-extras` to install the development
-environment first. The existing CI lint job runs this check; pre-commit.ci leaves
-it to that job because the hook needs the project environment.
+environment first. The pre-push gate runs this check.
 
 The migration retains unsafe-return, redundant-cast, unused-ignore, and redundant
 condition diagnostics. Ty checks unannotated function bodies by default. Its

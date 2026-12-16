@@ -10,7 +10,7 @@ release. GraphForge ships one version across 21 crates (crates.io), the
 | Trigger                                                                      | Result                                                                                                                                                                            |
 | ---------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Push of a `v*` tag                                                           | Builds everything, smoke-tests it, waits for approval of the `release` environment, publishes, creates the GitHub Release, then installs from PyPI and npm and runs a smoke test. |
-| Manual run (`workflow_dispatch`) or a pull request touching the release path | Dry run: builds, packs, and smoke-tests everything. Nothing is uploaded.                                                                                                          |
+| Manual run (`workflow_dispatch`); do one for a pull request touching the release path | Dry run: builds, packs, and smoke-tests everything. Nothing is uploaded.                                                                                                          |
 
 Build jobs: 3 wheels (Linux x86_64 manylinux 2_17, macOS arm64, Windows
 amd64), the sdist, 5 Node addons, the 9 npm tarballs, and a dry-run package of
@@ -110,7 +110,10 @@ The version setter updates package identities, not supported API compatibility.
    `python3 scripts/set_release_version.py X.Y.Z`, then
    `make release-version-check`. The command updates Cargo, the lockfile,
    Python, and the Node, CLI, and skills packages together.
-2. Optional local check of crate packaging: `make publish-dry-run`.
+2. On the merged commit, run every local lane with `make pre-push ARGS=--all`,
+   and the native Windows tests with
+   `gh workflow run windows-storage.yml --ref main`. Optionally check crate
+   packaging with `make publish-dry-run`.
 3. Dry run the merged commit: `gh workflow run publish.yaml --ref main`. Wait
    for it to pass.
 4. Tag the merged commit and push the tag. The tag must equal `vX.Y.Z`:
