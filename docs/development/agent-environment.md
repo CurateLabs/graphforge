@@ -140,16 +140,26 @@ missing tool fails the gate.
 
 | Lane | Runs when | Needs |
 | --- | --- | --- |
-| Static checks, script self-tests, Rust, lean features | anything but prose changed | Rust, cargo-nextest, uv, pnpm, Node |
-| Python and Node bindings | anything but prose changed | also the `wasm32-unknown-unknown` target and `wasm-bindgen` (`scripts/ci/install-wasm-bindgen.sh "$HOME/.cargo"`) |
+| Static checks, script self-tests | anything but prose changed | Rust, uv, pnpm, Node |
+| Rust | anything but prose, `benchmarks/` and `iac/` changed | also cargo-nextest |
+| Lean features | as Rust, except when only the CLI, binding or protocol-wasm crates changed | as Rust |
+| Python and Node bindings | as Rust | also the `wasm32-unknown-unknown` target and `wasm-bindgen` (`scripts/ci/install-wasm-bindgen.sh "$HOME/.cargo"`) |
 | Benchmark harness | crates or `benchmarks/` | Rust, uv |
 | Documentation site | `docs/`, `docs-site/`, pnpm manifests | pnpm |
 | Licenses | `Cargo.lock` or license configuration | cargo-deny, cargo-about |
 | Agent skills | `packages/agent-skills/`, `project-skills/`, pnpm manifests | pnpm |
 | Pulumi, Terraform | `iac/`, `docs/contracts/`, the CLI and repository entry points | Pulumi; Go and Terraform |
 
+When every product change is inside `crates/`, the nextest run covers the changed
+crates and the crates that depend on them (`rdeps`); any other product change
+runs the whole workspace. Doctests always cover the workspace, and BDD and the
+differential tests run with the lean features. `docs/reference/cli-errors.md`,
+`docs/guide/agent-automation.md` and `docs/guide/quickstart.md` count as product
+changes because tests read them. A second gate in the same clone waits for the
+first.
+
 All lanes together build about 120 GB. Set `CARGO_TARGET_DIR` to share it between
-worktrees, and run one gate at a time.
+worktrees.
 
 Windows storage tests need Windows. Run them with
 `gh workflow run windows-storage.yml --ref <branch>` for a change to
@@ -180,8 +190,8 @@ required feature is outside its package's default set, which the workspace run
 skips; any test target with a `required-features` outside the default set must
 be run with an explicit `--features` flag as shown above. Install nextest with
 `cargo install --locked cargo-nextest`. The
-lane uses the dev/test profile, which keeps debug assertions and overflow
-checks on; do not substitute a release profile.
+lane uses the dev/test profile, which optimizes lightly (`Cargo.toml`) but keeps
+debug assertions and overflow checks on; do not substitute a release profile.
 
 Cargo discovers each crate's `tests/*.rs` files itself, so adding a Rust test
 file needs no build-description edit; at most a `[[test]]` entry in the crate's

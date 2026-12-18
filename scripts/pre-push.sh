@@ -16,6 +16,12 @@ if [[ "${1:-}" == --all ]]; then
   all=true
   shift
 fi
+# One gate at a time per clone: two at once would exhaust memory and disk.
+if command -v flock >/dev/null; then
+  exec 9>"$(git rev-parse --path-format=absolute --git-common-dir)/pre-push.lock"
+  flock -n 9 || { echo "pre-push: waiting for another gate in this clone." >&2; flock 9; }
+fi
+
 commit="$(git rev-parse --verify "${1:-HEAD}^{commit}")"
 tree="$(git rev-parse "$commit^{tree}")"
 passed="$(git rev-parse --path-format=absolute --git-common-dir)/pre-push-passed"
@@ -44,11 +50,24 @@ if changed '^(scripts/pre-push\.sh|\.githooks/pre-push)$'; then all=true; fi
 
 # Prose is documentation pages and top-level Markdown. Markdown under crates/,
 # project-skills/, packages/, or tests/ ships in a package or is read by a test.
+# The product suites read the three pages in `tested_docs`.
 prose='^(docs/.*\.mdx?|[^/]+\.md|\.github/.*|docs-site/.*)$'
-if [[ "$all" == true ]] || { [[ -n "$files" ]] && grep -Evq "$prose" <<<"$files"; }; then
-  code=true
-else
-  code=false
+tested_docs='^docs/(reference/cli-errors|guide/agent-automation|guide/quickstart)\.md$'
+code_files="$({ grep -Ev "$prose" <<<"$files"; grep -E "$tested_docs" <<<"$files"; } || true)"
+# Nothing in the product reads the benchmark harness or the IaC components.
+product_files="$(grep -Ev '^((benchmarks|iac)/.*)?$' <<<"$code_files" || true)"
+# These crates are the top of the dependency graph: no other crate uses them.
+engine_files="$(grep -Ev '^(crates/graphforge-(cli|bindings-py|bindings-node|protocol-wasm)/.*)?$' <<<"$product_files" || true)"
+code=false product=false engine=false
+if [[ "$all" == true || -n "$code_files" ]]; then code=true; fi
+if [[ "$all" == true || -n "$product_files" ]]; then product=true; fi
+if [[ "$all" == true || -n "$engine_files" ]]; then engine=true; fi
+
+# When every product change is inside a crate, only that crate and the crates
+# that depend on it can behave differently. Anything else runs the workspace.
+affected='all()'
+if [[ "$all" == false && "$product" == true ]] && ! grep -Evq '^crates/graphforge-[^/]+/' <<<"$product_files"; then
+  affected="$(sed -E 's#^crates/([^/]+)/.*#rdeps(=\1)#' <<<"$product_files" | sort -u | paste -sd+ -)"
 fi
 
 need() {
@@ -69,13 +88,19 @@ rust() {
   libpython="$(uv run --no-sync python -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
   export LD_LIBRARY_PATH="$libpython${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
   export DYLD_FALLBACK_LIBRARY_PATH="$libpython${DYLD_FALLBACK_LIBRARY_PATH:+:$DYLD_FALLBACK_LIBRARY_PATH}"
-  make test-rust
-  # The custom-harness targets cannot answer nextest's --list protocol.
-  in_env cargo test --workspace --locked --test bdd --test disabled_allocations
+  # The custom-harness targets cannot answer nextest's --list protocol, so
+  # they run under `cargo test`.
+  in_env cargo nextest run --workspace --locked --no-fail-fast \
+    -E "($affected) and not ((package(graphforge-api) and binary(bdd)) or (package(graphforge-observability) and binary(disabled_allocations)))"
+  if [[ "$engine" == true ]]; then
+    in_env cargo test --workspace --locked --test bdd --test disabled_allocations
+  fi
   in_env cargo test --workspace --locked --doc
   # Targets whose required features are outside their package's default set.
-  in_env cargo nextest run --locked --no-fail-fast \
-    -p graphforge-exec --features differential-testing --test differential_traversal
+  if [[ "$engine" == true ]]; then
+    in_env cargo nextest run --locked --no-fail-fast \
+      -p graphforge-exec --features differential-testing --test differential_traversal
+  fi
 }
 
 # The lean feature sets are shipped configurations and compile different code.
@@ -225,9 +250,11 @@ if [[ "$code" == true ]]; then
   export PYO3_PYTHON
   lane "static checks" make check
   lane "script self-tests" make test-scripts
-  lane "Rust" rust
-  lane "lean features" lean
-  lane "Python and Node bindings" bindings
+  if [[ "$product" == true ]]; then
+    lane "Rust, $affected" rust
+    if [[ "$engine" == true ]]; then lane "lean features" lean; fi
+    lane "Python and Node bindings" bindings
+  fi
 else
   lane "static checks" make check-static
 fi
@@ -250,6 +277,10 @@ fi
 if [[ -n "$(git status --porcelain)" ]]; then
   echo "pre-push: the checks changed tracked files; commit or discard them:" >&2
   git status --short >&2
+  exit 1
+fi
+if [[ "$tree" != "$(git rev-parse 'HEAD^{tree}')" ]]; then
+  echo "pre-push: HEAD moved while the gate ran, so the result is not for $commit; run it again." >&2
   exit 1
 fi
 echo "$tree" >>"$passed"
