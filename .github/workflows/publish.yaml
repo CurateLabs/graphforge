@@ -4,8 +4,8 @@ name: Publish
 #
 # - Pushing a `v*` tag publishes to crates.io, PyPI, and npm, then creates the
 #   GitHub Release.
-# - A manual run, or a pull request that touches the release path, is a dry
-#   run: it builds, packs, and smoke-tests everything and uploads nothing.
+# - A manual run is a dry run: it builds, packs, and smoke-tests everything and
+#   uploads nothing. Run one for a pull request that changes the release path.
 # - Re-running a tag run is safe: every registry step skips a version (on PyPI,
 #   a file) that is already published.
 #
@@ -16,27 +16,6 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
-  pull_request:
-    paths:
-      - .github/workflows/publish.yaml
-      - scripts/publish_crates.py
-      - scripts/publish_npm.py
-      - scripts/set_release_version.py
-      - scripts/ci/crate-publish-plan.py
-      - scripts/templates/crate-readme.md
-      - scripts/sync_project_skills.py
-      - crates/graphforge-cli/build.rs
-      - crates/graphforge-cli/project-skills/**
-      - scripts/ci/prepare-napi-packages.py
-      - scripts/ci/package-native-cli.py
-      - scripts/ci/validate-napi-artifacts.py
-      - scripts/ci/multi-ontology-packaged-smoke.mjs
-      - scripts/ci/clang-aarch64-gnu.sh
-      - scripts/ci/hub-https-arm64-smoke.mjs
-      - scripts/ci/protocol-wasm-packaged-smoke.mjs
-      - scripts/ci/install-wasm-bindgen.sh
-      - packages/protocol-wasm/**
-      - crates/graphforge-protocol-wasm/**
 
 permissions:
   contents: read
@@ -44,7 +23,7 @@ permissions:
 # One publish lane per ref; never cancel an in-flight registry write.
 concurrency:
   group: publish-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: false
 
 env:
   CARGO_INCREMENTAL: 0

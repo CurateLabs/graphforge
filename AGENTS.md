@@ -5,10 +5,10 @@ Explicit maintainer instructions override this file.
 
 ## Workflow
 
-**Issue → branch from current `main` → focused PR to `main` → green CI → squash merge via the merge queue**
+**Issue → branch from current `main` → focused PR to `main` → local gate (`make pre-push`) → green CI Gate → squash merge via the merge queue**
 
 - Branch: `<type>/<issue>-<slug>`.
-- One issue and one concern per PR. Split only XL work or independently reviewable concerns when the review benefit justifies another CI cycle.
+- One issue and one concern per PR. Split only XL work or independently reviewable concerns when the review benefit justifies another gate run.
 - The issue body is the specification. Test its acceptance criteria.
 - Sequence work from live GitHub parent/sub-issue and blocked-by relationships, not issue numbers or remembered plans.
 - Preserve unrelated branches, worktrees, files, and agent work.
@@ -20,7 +20,7 @@ Sub-issues may split a canonical issue only to satisfy existing acceptance crite
 - A coordinated agent team holds at most **six unmerged changes** across all agents and worktrees: open PRs (including drafts) plus implemented local branches without PRs. Multiple branches for one concern count once. Unrelated contributors' and automated dependency PRs do not count.
 - Before starting or delegating implementation, inspect the live PR queue and local work. At or above the limit, review, test, fix, and merge existing changes first. Do not close PRs or hide work in local branches to satisfy the limit.
 - The coordinating agent owns integration. Merge the first PR that can meet the gate now, respecting live dependencies, without waiting for the rest of the batch. Recheck the queue after each merge and before assigning more implementation.
-- Refresh and run final CI for the next merge candidate only; do not rebase the whole queue after every merge. Start dependent implementation after its prerequisite merges; use waiting time for review, diagnosis, or acceptance-test planning.
+- Refresh and run the local gate for the next merge candidate only; do not rebase the whole queue after every merge. Start dependent implementation after its prerequisite merges; use waiting time for review, diagnosis, or acceptance-test planning.
 - A shared build or CI defect that blocks the queue gets a root-cause fix first. That bounded fix may temporarily exceed the limit; name the blocked PRs and drain the queue after it lands. This exception does not permit unrelated new work.
 - Report progress as merged outcomes and concrete blockers. A completed branch or green draft is still unfinished work.
 
@@ -41,28 +41,31 @@ See `docs/book/architecture/`.
 
 ## Validation
 
-Iterate on the narrowest test that covers the change. Run `make check` before pushing. CI runs the full suite on every PR; do not reproduce it locally unless a CI failure needs it.
+Tests run on your machine, before the push. CI runs no tests. Iterate on the narrowest test that covers the change, then let the pre-push gate run everything the change needs.
 
 ```bash
+make hooks                                    # once per clone: git push runs the gate
+make pre-push                                 # the gate, by hand (ARGS=--all for every lane)
 make check                                    # fmt, clippy, ruff, ty, workflow lint, repo checks; no tests
-make test-rust ARGS="-p graphforge-storage"   # the CI Rust lane, narrowed to what changed
+make test-rust ARGS="-p graphforge-storage"   # the Rust lane, narrowed to what changed
 make test-python                              # every Python binding suite, after rebuilding the wheel
 make test-node                                # every Node binding suite, after rebuilding the addon
 ```
 
-Cargo with nextest is the CI compile/test authority (ADR 0048). `.github/workflows/test.yml` is the whole PR gate: lint, the Rust suite, the lean feature builds, the bindings built from the same tree, and the platform storage tests. Adding a Rust test file needs no edit beyond Cargo. After changing Rust, rebuild the native bindings before running Python or Node tests (commands in `docs/development/agent-environment.md`).
+`scripts/pre-push.sh` is the gate: static checks, script self-tests, the Rust suite, the lean feature builds, the bindings built from the same tree, the benchmark harness, and the docs, license, skills and IaC lanes, chosen by the changed paths. It tests the committed tree and records each tree that passes. Never bypass it (`--no-verify`); a branch updated in the GitHub UI has not been tested, so update it locally and push. Cargo with nextest is the compile/test authority (ADR 0048). After changing Rust, rebuild the native bindings before running Python or Node tests by hand (commands in `docs/development/agent-environment.md`).
 
-A check belongs in the PR gate only if it lints, builds, or tests product code. Do not add checks whose subject is a workflow, a ledger, an inventory, or another check, and do not add a lane that re-runs tests another lane already runs.
+`.github/workflows/test.yml` runs `make check-static` and nothing else. Do not add builds or tests to CI, or a schedule to any workflow. Do not add checks whose subject is a workflow, a ledger, an inventory, or another check. Native Windows storage tests cannot run locally: dispatch `windows-storage.yml` on the branch when a change touches `#[cfg(windows)]` code or storage publication, and on `main` before a release.
 
 Run formatting after the final edit. Review intentional snapshot changes before accepting them. Keep native builds isolated with `CARGO_TARGET_DIR`; run at most two heavy builds concurrently and monitor disk.
 
 ## PR gate
 
-The sole required PR status is `CI Gate`, the last job of `.github/workflows/test.yml`, enforced by repository ruleset 19988544. Scheduled stress and operator qualification lanes are not required PR checks; `config/gate-registry.json` lists them and `make check` validates it.
+The sole required PR status is `CI Gate`, the only job of `.github/workflows/test.yml`, enforced by repository ruleset 19988544. Manual stress and operator qualification lanes are not required PR checks; `config/gate-registry.json` lists them and `make check` validates it.
 
 Merge only when:
 
 - acceptance criteria have direct tests or deterministic evidence;
+- `make pre-push` passed at the exact head SHA, and the PR says so with the lanes it ran;
 - CI Gate passes at the exact head SHA;
 - `mergeStateStatus` is `CLEAN`;
 - review findings were independently verified against current code;
@@ -70,15 +73,15 @@ Merge only when:
 - `closingIssuesReferences` contains exactly the intended issue;
 - the diff contains no unrelated changes.
 
-The ruleset enforces a squash merge queue: `gh pr merge --squash` enqueues the PR (the queue rejects `--delete-branch`), the queue reruns CI on the merge group, and the merge lands when that passes. The repository does not auto-delete branches; delete the branch after the merge lands. Do not rerun an unchanged tree to attach extra CI results; exact-head PR CI plus the queue run is the gate. After the merge, verify the squash commit on `main` and the issue closure.
+The ruleset enforces a squash merge queue: `gh pr merge --squash` enqueues the PR (the queue rejects `--delete-branch`), the queue reruns the static checks on the merge group, and the merge lands when that passes. The queue does not test the combined tree: if `main` moved in code your change depends on, update the branch and rerun the gate first. The repository does not auto-delete branches; delete the branch after the merge lands. Do not rerun an unchanged tree to attach extra results. After the merge, verify the squash commit on `main` and the issue closure.
 
 ## Issue close
 
-Close an issue when its acceptance-criteria **outcomes** are met: merged work (or an explicit documented non-code disposition), tests or other deterministic evidence for the stated criteria, and green checks for the changed surface before merge.
+Close an issue when its acceptance-criteria **outcomes** are met: merged work (or an explicit documented non-code disposition), tests or other deterministic evidence for the stated criteria, and a green local gate for the changed surface before merge.
 
 ## Release
 
-Pushing a `v<version>` tag runs `.github/workflows/publish.yaml`: it builds every artifact from that commit, publishes to crates.io, PyPI, and npm, and installs the wheel and the main npm packages from the registries. A pull request that touches the release path runs the same workflow as a dry run. `RELEASING.md` has the steps. Do not add release gates, candidate retention, or evidence records around it.
+Pushing a `v<version>` tag runs `.github/workflows/publish.yaml`: it builds every artifact from that commit, publishes to crates.io, PyPI, and npm, and installs the wheel and the main npm packages from the registries. For a pull request that touches the release path, dispatch the same workflow on its branch as a dry run. `RELEASING.md` has the steps. Do not add release gates, candidate retention, or evidence records around it.
 
 ## Failure handling
 

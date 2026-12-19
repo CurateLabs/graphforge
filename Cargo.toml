@@ -141,8 +141,15 @@ doc_markdown        = "allow"
 #
 # Reclaiming space (cargo never GCs stale per-commit artifacts): run
 # `scripts/clean-builds.sh` — see its header.
+# The test suites run in this profile. Light optimization makes them about three
+# times faster without slowing an incremental rebuild; debug assertions and
+# overflow checks stay on.
 [profile.dev]
 debug = "line-tables-only"
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2
 
 # Hashing is the cost of verifying a large package. Unoptimized SHA-256 runs at
 # about 25 MB/s, which made streaming a multi-GiB entry take minutes in a test.

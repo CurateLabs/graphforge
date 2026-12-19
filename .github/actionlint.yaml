@@ -1,5 +1,6 @@
 self-hosted-runner:
   labels:
+    - groundbox-2vcpu-ubuntu-2404
     - groundbox-4vcpu-ubuntu-2404
     - groundbox-8vcpu-ubuntu-2404
     - groundbox-16vcpu-ubuntu-2404

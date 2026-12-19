@@ -60,7 +60,7 @@ cargo test --workspace -- --nocapture
 cargo test --doc --workspace
 ```
 
-The CI Gate Rust lane runs the workspace under nextest; its exact commands are
+The pre-push Rust lane runs the workspace under nextest; its exact commands are
 in [agent-environment.md](agent-environment.md#rust-test-gate).
 
 ### v0.5.0 non-Cypher release conformance
@@ -170,7 +170,7 @@ PYO3_PYTHON="$python_test_exe" \
 ```
 
 `scripts/ci/python-build-mode-check.py` inspects the actual default and packaging
-Cargo feature graphs. It runs in `make check` (via `scripts/ci/repo-checks.sh`) and the CI Lint job
+Cargo feature graphs. It runs in `make check-static` (via `scripts/ci/repo-checks.sh`), locally and in CI
 before Clippy. Test builds, a real native import, and inspection of
 the distribution artifact's dynamic dependencies remain required evidence when
 changing linkage; a successful cdylib build alone does not prove the Rust-test
@@ -356,13 +356,11 @@ pass end-to-end before marking `"status": "supported"`.
 
 ## CI/CD
 
-GitHub Actions (`.github/workflows/test.yml`) runs the applicable jobs on every
-PR. Key jobs: `Lint` (Cargo fmt/Clippy + Python quality + policy checks),
-`Rust Tests` (nextest over the workspace), `Rust Harness, Doc, and Feature
-Tests`, `Python and Node Bindings` (full binding suites on Linux), `Windows
-Storage`, and the required `CI Gate`
-aggregate. See [`.github/workflows/README.md`](../../.github/workflows/README.md)
-for the full job list and local equivalents.
+Tests run locally, in the [pre-push gate](agent-environment.md#pre-push-gate).
+GitHub Actions (`.github/workflows/test.yml`) runs one job, the required
+`CI Gate`, which repeats the static checks (`make check-static`). See
+[`.github/workflows/README.md`](../../.github/workflows/README.md) for the
+manual workflows.
 
 ### Build-lane measurement method (ADR 0048)
 

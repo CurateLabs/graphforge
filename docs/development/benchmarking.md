@@ -319,28 +319,26 @@ BenchExec for the aggregate, and compares only when every provenance key
 host-local baseline. See `docs/reference/tck-compliance.md`. Divan orders
 scenarios by name, not Cucumber file order, and `cargo bench` builds with an
 optimizing profile while `cargo test` does not; both are provenance keys. The
-bench is not part of the PR CI Gate:
+bench is not part of the pre-push gate:
 `cargo test` and nextest do not run bench targets by default.
 `tests/tck_scenario_bench.rs` covers it there, running the benchmark in
 subprocesses: a passing scenario yields a keyed raw result, a failing step
 aborts without one, and test mode writes none.
 
 Functional benchmark checks (correctness, read counts, topology/I/O invariants)
-stay in ordinary product CI. Comparable performance measurements use Divan
+stay in the pre-push gate. Comparable performance measurements use Divan
 (`cargo bench`, CodSpeed) or BenchExec (native Linux cgroups-v2 hosts). Durable
 temp-root and admitted-host requirements are documented per workload in
 `benchmarks/README.md`.
 
 # Benchmarking with CodSpeed
 
-**Status:** Scheduled against the latest `main` (`CodSpeed` workflow)
+**Status:** Manual, against the latest `main` (`CodSpeed` workflow)
 
 The `CodSpeed` workflow measures a fixed set of Rust benchmarks against the
-latest `main` and reports the delta against the previous run. CPU simulation
-runs nightly; the `codspeed-macro` walltime job runs weekly, because CodSpeed's
-free plan includes 600 macro runner minutes a month and one walltime run takes
-about 56. Pull requests do not trigger it, and it is not part of the `CI Gate`
-aggregate.
+latest `main` and reports the delta against the previous run. It runs only when
+dispatched. The `codspeed-macro` walltime job takes about 56 of the 600 macro
+runner minutes a month in CodSpeed's free plan.
 
 ## What is measured
 
@@ -484,7 +482,7 @@ tradeoff. `scripts/ci/check-storage-benchmarks.py` freezes the v1 names and coun
    `[[bench]]` section with `harness = false`.
 2. Keep each benchmark deterministic and bounded — no network, no wall-clock
    dependence, and inputs built outside the measured closure.
-3. Benchmarks are not tests: the CI Gate Rust lane
+3. Benchmarks are not tests: the pre-push Rust lane
    ([agent-environment.md](agent-environment.md#rust-test-gate)) stays the
    authoritative compile/test surface, and `cargo codspeed` is a
    diagnostics-only Cargo path.
