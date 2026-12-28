@@ -15,7 +15,7 @@
     "@cucumber/cucumber": "^12.9.0",
     "@types/node": "^26.6.12",
     "apache-arrow": "^21.2.0",
-    "tsx": "^4.23.15",
+    "tsx": "^4.23.16",
     "typescript": "5.9.3"
   }
 }
