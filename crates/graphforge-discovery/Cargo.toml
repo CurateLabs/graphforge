@@ -17,7 +17,7 @@ spdx = { version = "=0.13.8", default-features = false }
 url = { workspace = true }
 
 png = "=0.18.1"
-roxmltree = "=0.21.2"
+roxmltree = "=0.21.3"
 quick-xml = "=0.42.0"
 
 # Emits TypeScript declarations from the wire types for the WebAssembly package.
