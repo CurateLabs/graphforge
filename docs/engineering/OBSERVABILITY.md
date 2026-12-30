@@ -22,7 +22,7 @@ provenance IDs, and structured errors ([`../releases/roadmap.md`](../releases/ro
 | Clean-install success             | Quickstart smokes after publish                     | `verify-published` job in `publish.yaml` | Pass from public registries                | Release operator |
 | Docs technical health             | Docs build; link integrity                          | `docs.yml` / Starlight (`docs-site/`)    | Green build                                | Docs owners      |
 | Scale honesty                     | Fixed-hop LIMIT materialization ratios              | Scale-limit CI gate                      | ≤3× rows on 10× edges for LIMIT 1000 shape | Maintainers      |
-| Rust CI correctness               | Workspace nextest, custom-harness targets, doctests | `Rust Tests` under `CI Gate`             | Green on Rust-classified PRs               | Maintainers      |
+| Rust CI correctness               | Workspace nextest, custom-harness targets, doctests | Rust lane of `make pre-push`             | Green before every Rust-changing push      | Maintainers      |
 
 Docs builds and links establish technical health, not reader comprehension.
 Usability requires observing the intended reader complete a task and explain

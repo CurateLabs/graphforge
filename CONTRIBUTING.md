@@ -33,16 +33,16 @@ Agent-oriented workflow and architecture rules are in [AGENTS.md](AGENTS.md).
 
 ### Validation (summary)
 
-Before pushing, run the Rust gates appropriate to the changed surface, then the
-Python/workspace mirror. Cargo with nextest is the CI build authority (ADR 0048);
-[docs/development/agent-environment.md](docs/development/agent-environment.md#rust-test-gate)
-gives the exact commands the CI Gate Rust lane runs.
+Tests run on your machine, not in CI. Install the hook once and `git push` runs
+every test the change needs; CI then repeats only the static checks.
 
 ```bash
-cargo fmt --all -- --check
-cargo clippy --workspace -- -D warnings
-make check   # Python format/lint/type-check/security, workflow lint, repo-checks
+make hooks      # once per clone
+make pre-push   # the same gate, by hand
 ```
+
+A tree that passed is not tested again. The tools each lane needs are in
+[docs/development/agent-environment.md](docs/development/agent-environment.md#pre-push-gate).
 
 ## Getting help
 

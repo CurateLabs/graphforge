@@ -60,14 +60,15 @@ as `NODE_AUTH_TOKEN` and publishes without provenance. PyPI uses `uv publish`.
 A crate name that has never been published is uploaded with the repository secret
 `CARGO_REGISTRY_TOKEN`, because crates.io Trusted Publishing cannot create a crate.
 
-Required TESTING.md gates (TCK, applicable contract gates) are enforced by `CI Gate` on the PR
-that lands the release commit on `main`; the tag run does not repeat them.
+Required TESTING.md gates (TCK, applicable contract gates) are enforced by the pre-push gate
+on the release commit; the tag run does not repeat them. Run `make pre-push ARGS=--all` and the
+manual `windows-storage.yml` workflow on the release commit before tagging.
 
 ## Environments and promotion
 
 | From | To | Required evidence / approval |
 | --- | --- | --- |
-| PR branch | `main` | Focused PR, green CI Gate, clean review threads |
+| PR branch | `main` | Focused PR, passing `make pre-push`, green CI Gate, clean review threads |
 | `main` commit | Dry run | Manual `publish.yaml` run: everything built, packed, and smoke-tested; nothing uploaded |
 | `v<version>` tag | Registries and GitHub Release | Approval of the `release` environment; `publish.yaml` publishes |
 | Published artifacts | Verified | The `verify-published` job installs from PyPI and npm and runs a smoke test |

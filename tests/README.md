@@ -165,7 +165,7 @@ Tests run automatically on:
 - Pull request creation
 - Pull request updates
 
-See `.github/workflows/test.yml` for CI configuration.
+Tests run in the pre-push gate, `scripts/pre-push.sh`; CI runs only static checks.
 
 ## Resources
 

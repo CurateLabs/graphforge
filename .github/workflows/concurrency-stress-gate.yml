@@ -1,8 +1,6 @@
 name: Concurrency Stress Gate
 
 on:
-  schedule:
-    - cron: "17 11 * * 1"
   workflow_dispatch:
     inputs:
       iterations:

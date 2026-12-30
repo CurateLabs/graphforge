@@ -19,11 +19,6 @@
       "fuzz",
       "run"
     ],
-    "github-automation": [
-      "python3",
-      "scripts/ci/gate-registry.py",
-      "validate"
-    ],
     "matrix-gate": [
       "python3",
       "scripts/ci/gate-registry.py",
@@ -48,11 +43,17 @@
     ],
     "repository-policy": [
       "make",
-      "check"
+      "check-static"
     ],
     "visualization-stress": [
       "python3",
       "examples/visualization/stress/harness/run.py"
+    ],
+    "windows-storage": [
+      "gh",
+      "workflow",
+      "run",
+      "windows-storage.yml"
     ]
   },
   "matrix_variants": {
@@ -68,7 +69,7 @@
       "command": "codspeed",
       "args": [],
       "evidence_contract": "codspeed-measurement",
-      "freshness": "latest_main_change",
+      "freshness": "diagnostic",
       "sha_rule": "exact_main"
     },
     {
@@ -84,7 +85,7 @@
         "stress"
       ],
       "evidence_contract": "graphforge-concurrency-stress/1",
-      "freshness": "14d",
+      "freshness": "diagnostic",
       "sha_rule": "exact_main"
     },
     {
@@ -95,7 +96,7 @@
       "command": "coverage-baseline",
       "args": [],
       "evidence_contract": "rust-coverage-ledger",
-      "freshness": "1d",
+      "freshness": "diagnostic",
       "sha_rule": "exact_main"
     },
     {
@@ -122,7 +123,7 @@
         "certification"
       ],
       "evidence_contract": "graphforge-durability-certification/1",
-      "freshness": "14d",
+      "freshness": "diagnostic",
       "sha_rule": "exact_main"
     },
     {
@@ -133,19 +134,8 @@
       "command": "fuzz",
       "args": [],
       "evidence_contract": "cargo-fuzz-artifacts",
-      "freshness": "1d",
+      "freshness": "diagnostic",
       "sha_rule": "exact_main"
-    },
-    {
-      "id": "pr-labeler",
-      "path": ".github/workflows/pr-labeler.yml",
-      "role": "supporting_automation",
-      "owner": "repository",
-      "command": "github-automation",
-      "args": [],
-      "evidence_contract": "labels",
-      "freshness": "current_run",
-      "sha_rule": "event_sha"
     },
     {
       "id": "publish",
@@ -178,6 +168,17 @@
       "args": [],
       "evidence_contract": "graphforge-visualization-limits/1",
       "freshness": "diagnostic",
+      "sha_rule": "exact_commit"
+    },
+    {
+      "id": "windows-storage",
+      "path": ".github/workflows/windows-storage.yml",
+      "class": "scheduled_health_stress",
+      "owner": "storage",
+      "command": "windows-storage",
+      "args": [],
+      "evidence_contract": "native-windows-storage-tests",
+      "freshness": "before_release",
       "sha_rule": "exact_commit"
     }
   ],

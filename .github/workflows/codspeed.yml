@@ -1,10 +1,10 @@
 name: CodSpeed
 
-# Nightly performance measurement for the Rust surface. Benchmarks are
+# Manual performance measurement for the Rust surface on the latest `main`. Benchmarks are
 # divan targets built through `cargo codspeed` and measured with CodSpeed's
 # CPU simulation instrument for pure kernels and CodSpeed Macro Runners for
-# durable I/O walltime. These builds are diagnostics-only: the CI Gate Rust
-# Tests lane remains the authoritative compile/test surface (ADR 0048).
+# durable I/O walltime. These builds are diagnostics-only: `make pre-push` is the
+# compile/test surface (ADR 0048).
 #
 # CodSpeed compares each run against the previous one, which catches a step
 # regression and nothing else. The ingest floor gate in `storage-walltime` is the
@@ -14,19 +14,12 @@ name: CodSpeed
 # (#1476) — so a slow drift that never regresses in a single step cannot pass
 # indefinitely, and an improvement cannot land unrecorded (#1387).
 #
-# The walltime job runs weekly, not nightly: a run spends about 56 minutes on
-# the codspeed-macro runner, and CodSpeed's free plan includes 600 macro runner
-# minutes a month. The simulation job uses no macro minutes and stays nightly.
+# The walltime job spends about 56 minutes on the codspeed-macro runner, and
+# CodSpeed's free plan includes 600 macro runner minutes a month.
 on:
   workflow_dispatch:
-  schedule:
-    # Nightly except Monday: simulation only.
-    - cron: "17 7 * * 0,2-6"
-    # Monday: simulation plus the macro-runner walltime job.
-    - cron: "17 7 * * 1"
 
 permissions:
-  actions: read
   contents: read
   # OpenID Connect authentication with CodSpeed (no long-lived token).
   id-token: write
@@ -36,13 +29,12 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  nightly:
+  main:
     name: Check Latest Main
     runs-on: groundbox-4vcpu-ubuntu-2404
     timeout-minutes: 10
     outputs:
       sha: ${{ steps.main.outputs.sha }}
-      should-run: ${{ steps.decision.outputs.should-run }}
     steps:
       - name: Checkout latest main
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -52,46 +44,17 @@ jobs:
         id: main
         shell: bash
         run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-      - name: Find latest successful nightly SHA
-        id: previous
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          previous=""
-          if curl --fail --silent --show-error \
-            --header "Authorization: Bearer $GH_TOKEN" \
-            --header "X-GitHub-Api-Version: 2022-11-28" \
-            "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/workflows/codspeed.yml/runs?branch=main&event=schedule&status=success&per_page=1" \
-            --output nightly-runs.json; then
-            previous="$(python3 -c 'import json; data=json.load(open("nightly-runs.json", encoding="utf-8")); runs=data.get("workflow_runs", []); print(runs[0]["head_sha"] if runs else "")')"
-          fi
-          echo "sha=$previous" >> "$GITHUB_OUTPUT"
-      - name: Decide whether benchmarks are needed
-        id: decision
-        shell: bash
-        run: |
-          set -euo pipefail
-          should_run=true
-          # The weekly walltime run is never skipped: the previous successful
-          # run on this SHA may have been a simulation-only night.
-          if [[ "${{ github.event_name }}" == "schedule" && "${{ github.event.schedule }}" != "17 7 * * 1" && "${{ steps.previous.outputs.sha }}" == "${{ steps.main.outputs.sha }}" ]]; then
-            should_run=false
-          fi
-          echo "should-run=$should_run" >> "$GITHUB_OUTPUT"
 
   benchmarks:
     name: Rust Benchmarks
-    needs: nightly
-    if: needs.nightly.outputs.should-run == 'true'
+    needs: main
     runs-on: groundbox-4vcpu-ubuntu-2404
     timeout-minutes: 60
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.nightly.outputs.sha }}
+          ref: ${{ needs.main.outputs.sha }}
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # master
@@ -119,10 +82,7 @@ jobs:
 
   storage-walltime:
     name: Durable Storage Walltime (CodSpeed Macro ARM64)
-    needs: nightly
-    if: >-
-      needs.nightly.outputs.should-run == 'true' &&
-      (github.event_name == 'workflow_dispatch' || github.event.schedule == '17 7 * * 1')
+    needs: main
     # Walltime comparisons require CodSpeed's isolated bare-metal runner.
     # Shared hosted runners are intentionally not a fallback.
     runs-on: codspeed-macro
@@ -132,7 +92,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.nightly.outputs.sha }}
+          ref: ${{ needs.main.outputs.sha }}
       - uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # master
         with:
           toolchain: "1.96.0"
@@ -153,7 +113,7 @@ jobs:
           GF_INGEST_GATE_BANKED_HOST: codspeed-macro
           GF_INGEST_FLOOR_GATE_JSON: ${{ github.workspace }}/ingest-floor-gate.json
         run: cargo bench -p graphforge-storage --bench storage_io
-      # One-day transfer retention, matching the storage policy for a nightly
+      # One-day transfer retention, matching the storage policy for a manual
       # measurement: this is neither a publication nor a certification artifact.
       # The durable record of the numbers is the CodSpeed walltime series and
       # the gate step's own log.
@@ -161,7 +121,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: ingest-floor-gate-${{ needs.nightly.outputs.sha }}
+          name: ingest-floor-gate-${{ needs.main.outputs.sha }}
           path: ingest-floor-gate.json
           if-no-files-found: error
           retention-days: 1
@@ -179,15 +139,14 @@ jobs:
           run: cargo codspeed run
 
   storage-memory:
-    name: Scheduled Storage Peak Memory Artifact
-    needs: nightly
-    if: github.event_name == 'workflow_dispatch' && needs.nightly.outputs.should-run == 'true'
+    name: Storage Peak Memory Artifact
+    needs: main
     runs-on: groundbox-4vcpu-ubuntu-2404
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.nightly.outputs.sha }}
+          ref: ${{ needs.main.outputs.sha }}
       - uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # master
         with:
           toolchain: "1.96.0"

@@ -10,7 +10,7 @@ retries-as-green, and weakened assertions do not satisfy gates (`AGENTS.md`,
 has a wall-clock target, sheds work that is not required for its objective, and
 parallelizes the rest. Full `llvm-cov` / `make coverage-rust` is a
 local (or coverage-sensitive) honesty tool — **PR CI does not run full coverage**.
-The **Coverage** workflow runs the same ledger nightly against `main` and fails
+The **Coverage** workflow runs the same ledger by hand against `main` and fails
 on a breached floor, so drift surfaces within a day rather than at release
 time. Repository policy keeps full `llvm-cov` out of pull-request CI, where its
 cost would be paid on every review cycle; coverage is excluded from
@@ -30,12 +30,13 @@ timing) is defined in [`../development/benchmarking.md`](../development/benchmar
 | Surface                      | Objective                                 | Required when                                | Wall-clock target   | Must keep                                                                                                          | Shed / defer                             |
 | ---------------------------- | ----------------------------------------- | -------------------------------------------- | ------------------- | ------------------------------------------------------------------------------------------------------------------ | ---------------------------------------- |
 | `make check`                 | Policy/format                             | Local habit                                  | ~30s                | lint/license/workflow                                                                                              | Full coverage                            |
-| PR Test Suite + CI Gate      | Changed-surface correctness               | Every PR → `main`                            | ≤10m p50 / ≤12m p95 | Classifier, same-SHA Linux bindings, workspace tests, Gate                                                         | Multi-OS, load, llvm-cov, release builds |
+| `make pre-push` | Changed-surface correctness | Every push | Measured per host | Workspace tests, lean features, same-tree Linux bindings, benchmark harness | Multi-OS, load, llvm-cov, release builds |
+| CI Gate | Static checks only | Every PR → `main` | ≤2m | `make check-static` | Every build and test |
 | `make coverage-rust`         | Honest floors                             | Coverage-sensitive changes / floor claims    | ≤20m p50 local      | Hash/runtime/ledger; real acceptance                                                                               | HTML by default                          |
-| Coverage                     | Floor drift detection                     | Every merge → `main`                         | ≤180m ceiling       | Every floor, and the recorded baseline                                                                             | Running on pull requests                 |
-| Publish dry run              | Release bytes build, pack, and smoke-test | Manual run or a PR touching the release path | N/A                 | Everything `publish.yaml` builds; nothing uploaded                                                                 | Registry writes                          |
+| Coverage | Floor drift detection | Manual | ≤180m ceiling | Every floor, and the recorded baseline | Running on pull requests |
+| Publish dry run              | Release bytes build, pack, and smoke-test | Manual run, for a PR touching the release path | N/A                 | Everything `publish.yaml` builds; nothing uploaded                                                                 | Registry writes                          |
 | `publish.yaml` on a `v*` tag | Build, publish, and verify one release    | Cutting a release                            | N/A                 | Build and smoke tests, then registry writes after `release` environment approval, then install from the registries | Full PR suite re-run                     |
-| Fuzz / stress / viz          | Diagnostic                                | Schedule/manual                              | N/A                 | Not merge or publish blockers                                                                                      | —                                        |
+| Fuzz / stress / viz / Windows storage | Diagnostic; native Windows behavior | Manual | N/A | Not merge or publish blockers | — |
 
 Publishing is one workflow, `publish.yaml`; `RELEASING.md` describes it and
 [`PUBLISHING.md`](PUBLISHING.md) maps artifacts to registries.
@@ -101,29 +102,24 @@ Ordinary implementation issues close on acceptance-criteria outcomes and green
 checks for the **changed surface**. They do **not** require a release run; see
 `AGENTS.md` § Issue close.
 
-### Pull-request contract (Test Suite + CI Gate)
+### Pull-request contract (pre-push gate + CI Gate)
 
-- A deterministic classifier enables only the Rust, Python, Gherkin, binding, or
-  agent-skills jobs that own the diff. Docs-only PRs do not compile native code.
-- One required **CI Gate** aggregates applicable jobs: intentionally skipped
-  lanes are fine; failed or cancelled applicable jobs are not.
-- PR native binding acceptance is **Linux-only** and uses Cargo’s `dev` profile.
-  That is fast feedback, not multi-OS certification.
-- When Rust surfaces change, Test Suite runs the authoritative Cargo tests
-  (`Rust Tests`: nextest over the workspace, then the custom-harness targets and
-  doctests; ADR 0048) plus Cargo fmt/clippy, and also runs
-  native filesystem publication/admission tests on
-  `groundbox-windows-4vcpu`, including the `graphforge-storage`
-  project-root lock unit tests that Linux CI cannot execute. `CI Gate`
-  aggregates it. There is no macOS lane: macOS minutes cost about seven times
-  4 vCPU Linux minutes, and the macOS artifacts are built and smoke-tested only by
+- Tests run on the contributor's machine, in the
+  [pre-push gate](../development/agent-environment.md#pre-push-gate). It picks
+  lanes from the changed paths; docs-only changes do not compile native code.
+- CI has one job, the required **CI Gate**. It runs the static checks and
+  neither builds nor tests.
+- Native binding acceptance before a push covers the contributor's platform and
+  uses Cargo’s `dev` profile. That is fast feedback, not multi-OS certification.
+- Windows storage tests need Windows and run by hand (`windows-storage.yml`).
+  There is no macOS lane; the macOS artifacts are built and smoke-tested only by
   `publish.yaml`.
-- Repository policy always validates workflow syntax, the classifier, domain
-  dependency directions, and license compliance.
+- The merge queue does not test the combined tree. The next local gate run on
+  `main` does.
 
 ### Release build (`publish.yaml`)
 
-A manual run, or a pull request that touches the release path, builds the
+A manual run builds the
 release artifacts without uploading them. The wheel lanes clean-install the
 wheel on Linux, macOS, and Windows and run the Python smoke, GIL-release, and
 multi-ontology tests; the Node lanes load and run the native addon where the
@@ -136,7 +132,7 @@ run.
 installed abi3 wheel (build → clean-install → smoke tests). It is **not** a
 second MSVC `cargo test` of the full Rust workspace. Windows project-root lock,
 filesystem admission/primitive, and publication-kill fault-oracle cross-checks
-are hosted by Test Suite `Windows Storage`.
+are hosted by the manual `Windows Storage` workflow.
 Do not treat “wheel smoke green” as “every Rust unit test ran under MSVC.”
 
 ### Non-Cypher surface inventory
@@ -588,7 +584,7 @@ coverage honesty.
 The floors are enforced by the **Coverage** workflow
 (`.github/workflows/coverage-baseline.yml`).
 
-It runs nightly against `main`, enforces every floor, and records the baseline.
+It runs by hand against `main`, enforces every floor, and records the baseline.
 Its patch total compares `HEAD` against the last `main` commit at least 24 hours
 old, so one run covers the day's merges as a single patch. A day without merges
 measures an empty patch and still judges the total floors.
@@ -676,7 +672,7 @@ make check
 # Changed-surface validation
 cargo fmt --all -- --check
 cargo clippy --workspace -- -D warnings
-make test-rust                     # CI Rust lane (narrow: make test-rust ARGS="-p <crate>")
+make test-rust                     # pre-push Rust lane (narrow: make test-rust ARGS="-p <crate>")
 make test-tck
 
 # Coverage-sensitive changes / floor claims (local; not PR CI)
@@ -708,11 +704,11 @@ identifiers; they are not product milestone labels.
 
 | Workflow surface                                    | Role                                                                                                             |
 | --------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
-| `.github/workflows/test.yml` (Test Suite + CI Gate) | Classified PR/`main` policy, Rust, bindings, concurrency short matrix (not full llvm-cov)                        |
-| `.github/workflows/docs.yml`                        | Starlight `pnpm docs:build`                                                                                      |
-| `.github/workflows/publish.yaml`                    | Release: builds every artifact from a `v*` tag, publishes, verifies; dry run on manual runs and release-path PRs |
+| `.github/workflows/test.yml` (CI Gate) | `make check-static`; no builds, no tests |
+| `.github/workflows/docs.yml` | Builds and deploys the Starlight site from `main` |
+| `.github/workflows/publish.yaml`                    | Release: builds every artifact from a `v*` tag, publishes, verifies; manual runs are dry runs |
 
-Merge requires green required checks and CI Gate at the exact head SHA.
+Merge requires a passing `make pre-push` and CI Gate at the exact head SHA.
 `publish.yaml` publishes releases; it is not a close ritual for ordinary
 implementation issues. Details:
 [`.github/workflows/README.md`](../../.github/workflows/README.md).

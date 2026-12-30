@@ -121,6 +121,14 @@ Cargo, from the dispatch harness (test step only):
    same way.
 5. **The gate does not change.** `CI Gate` remains the sole required status.
 
+**Amended 2026-12-15.** The Rust lane moved out of CI. Cargo with nextest is
+still the only compile/test authority, but decisions 1 and 2 now apply to the
+[pre-push gate](../development/agent-environment.md#pre-push-gate)
+(`scripts/pre-push.sh`), which runs the same commands on the contributor's
+machine. `CI Gate` is still the sole required status and runs only static
+checks. The maintainer chose this to end per-push CI cost; the trade is that
+nothing outside the contributor's machine tests a change before it lands.
+
 ## Options considered
 
 - **(b) Bazel kept only for a hermetic release build.** This keeps both build
